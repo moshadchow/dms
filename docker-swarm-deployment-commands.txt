@@ -1,0 +1,48 @@
+=============Copy project folder to remote server============
+cd /d E:\xfl-projects
+
+tar --exclude=node_modules --exclude=.git --exclude=__pycache__ --exclude=.venv --exclude=venv --exclude=.env --exclude="*.log" --exclude=.idea --exclude=.vscode --exclude=.claude --exclude=.github --exclude=.opencode -czf - dms | ssh almalinux@123.176.58.16 "tar -xzf - -C /var/www/"
+
+8TsUDVVWhRVgIqa
+
+=============Docker build============
+
+- docker ps
+
+- docker stop container_id1 container_id2 
+
+- docker rm container_id1 container_id2
+
+- docker images ls
+
+- docker images
+
+- sudo docker compose -f compose.prod.yaml up --build -d
+
+- sudo docker compose -f compose.prod.yaml down -v
+
+=============Docker DB up============
+
+- sudo docker compose -f compose.prod.yaml up -d db
+
+
+===================Docker Compose DB access=========================
+- sudo docker exec -it dms-db-1 psql -U dmsuser -d dmsdb
+
+
+- sudo docker compose -f compose.prod.yaml exec db psql -U dmsuser -d dmsdb -c "\dT+"
+- sudo docker compose -f compose.prod.yaml exec db psql -U dmsuser -d dmspass_2026 -c "\d workflow_instances"
+
+=============Docker Swarm build============
+
+- docker swarm init
+- docker node ls
+- echo -n "postgresql+psycopg2://dmsuser:dmspass_2026@db:5432/dmsdb" | docker secret create databse_url -
+- docker secret ls
+===================Docker Swarm DB access=========================
+sudo docker ps --filter "label=com.docker.swarm.service.name=dmsfastapi_db"
+sudo docker exec -it <container-id-or-name> psql -U dmsuser -d dmsdb
+
+==================Add secrects (from.env_prod) to Docker swarm==========================
+export DATABASE_URL=$$(cat /run/secrets/db_echo) &&
+
