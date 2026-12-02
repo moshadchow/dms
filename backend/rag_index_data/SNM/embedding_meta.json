@@ -1,0 +1,4 @@
+{
+  "embedding_fingerprint": "google:models/gemini-embedding-2",
+  "expected_chunk_count": 13
+}

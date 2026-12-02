@@ -32,6 +32,7 @@ from db_backups.scheduler import (
     stop_scheduler  as stop_db_backup_scheduler,
 )
 from db_backups.service  import get_db_backup_root
+from rag.router import router as rag_router
 
 
 @asynccontextmanager
@@ -150,7 +151,7 @@ app.include_router(company_profile_router,   prefix=f"{API}/companies",         
 app.include_router(correspondence_router,    prefix=f"{API}/correspondences",       tags=["Correspondence"])
 app.include_router(antivirus_router,         prefix=f"{API}/antivirus",            tags=["Antivirus"])
 app.include_router(backups_router,           prefix=f"{API}/backups",              tags=["Backups"])
-app.include_router(db_backups_router,        prefix=f"{API}/db-backups",           tags=["Database Backups"])
+app.include_router(rag_router,           prefix=f"{API}/rag",              tags=["RAG"])
 
 
 # ── Custom OpenAPI — replace OAuth2 with clean HTTPBearer ────

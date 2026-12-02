@@ -23,6 +23,7 @@ const CorrespondenceListPage = lazy(() => import('@/pages/CorrespondenceListPage
 const CorrespondenceCreatePage = lazy(() => import('@/pages/CorrespondenceCreatePage'))
 const CorrespondenceDetailPage = lazy(() => import('@/pages/CorrespondenceDetailPage'))
 const CorrespondenceEditPage = lazy(() => import('@/pages/CorrespondenceEditPage'))
+const RagChatPage = lazy(() => import('@/pages/RagChatPage'))
 const NotFoundPage  = lazy(() => import('@/pages/NotFoundPage'))
 const ForbiddenPage = lazy(() => import('@/pages/ForbiddenPage'))
 
@@ -107,7 +108,7 @@ export default function App() {
               <Route path="/memos"           element={<MemoListPage />} />
               <Route path="/memos/new"       element={<MemoDraftPage key="new" />} />
               <Route path="/memos/:id"       element={<MemoDetailPage />} />
-              <Route path="/memos/:id/edit"  element={<MemoDraftPage key="edit" />} />
+              <Route path="/rag" element={<RagChatPage />} />
             </Route>
           </Route>
 

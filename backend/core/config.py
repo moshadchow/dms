@@ -142,6 +142,21 @@ class Settings(BaseSettings):
     # future multi-worker deployment.
     DB_BACKUP_SCHEDULER_ENABLED:      bool = True
     DB_BACKUP_SCHEDULER_TICK_SECONDS: int  = 300
+    # ── RAG (spec 38) ──────────────────────────────────────
+    RAG_INDEX_ROOT: str = "rag_index_data"
+    GOOGLE_API_KEY: str = ""
+    RAG_EMBEDDING_PROVIDER: str = "google"
+    RAG_CHAT_MODEL: str = "gemini-3.8-flash"
+    RAG_EMBEDDING_MODEL: str = "gemini-embedding-2"
+    RAG_RETRIEVAL_K: int = 4
+    RAG_RETRIEVAL_FETCH_K: int = 20
+    RAG_CHUNK_SIZE: int = 1000
+    RAG_CHUNK_OVERLAP: int = 200
+    RAG_MAX_EXTRACTION_CHARS: int = 200000
+    RAG_MAX_CHUNKS_PER_DOC: int = 500
+    RAG_RETRIEVAL_FINAL_K: int = 4
+    RAG_CONTEXT_MAX_CHARS: int = 2000
+
     # pg_dump executable — a bare name resolved on PATH, or an absolute
     # path so a server can pin a specific major version's client.
     PG_DUMP_PATH: str = "pg_dump"

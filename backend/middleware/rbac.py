@@ -85,7 +85,9 @@ ROUTE_PERMISSION_MAP: dict[tuple[str, str], PermissionAction] = {
     # Deployment-scoped (no company_id), so every route is SuperAdmin-only
     # at the endpoint — this map is only the coarse pre-filter, and ADMIN
     # bypasses it entirely via User.is_admin().
-    ("GET",    "/api/v1/db-backups"):     PermissionAction.VIEW,
+    ("POST",   "/api/v1/rag/query"):     PermissionAction.VIEW,
+    ("GET",    "/api/v1/rag/history"):   PermissionAction.VIEW,
+    ("DELETE", "/api/v1/rag/history"):    PermissionAction.DELETE,
     ("POST",   "/api/v1/db-backups"):     PermissionAction.CREATE,
     ("PUT",    "/api/v1/db-backups"):     PermissionAction.UPDATE,
 }

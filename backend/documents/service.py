@@ -528,6 +528,17 @@ class DocumentService:
             user=current_user,
         )
 
+        # Index for RAG (best-effort, does not roll back upload)
+        try:
+            from company_profile.models import Company
+            from rag.service import RagService
+            company = self.session.get(Company, current_user.company_id)
+            if company:
+                RagService(self.session).index_document(doc, company)
+        except Exception as exc:
+            import logging
+            logging.getLogger("dms.rag").exception("RAG indexing failed for document %s: %s", doc.id, exc)
+
         # Convert to Pydantic BEFORE session closes
         return self._to_read(doc)
 
