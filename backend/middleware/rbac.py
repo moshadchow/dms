@@ -81,6 +81,13 @@ ROUTE_PERMISSION_MAP: dict[tuple[str, str], PermissionAction] = {
     ("GET",    "/api/v1/backups"):        PermissionAction.VIEW,
     ("POST",   "/api/v1/backups"):        PermissionAction.CREATE,
     ("PUT",    "/api/v1/backups"):        PermissionAction.UPDATE,
+    # ── Share Links (spec 40) ─────────────────
+    ("POST",   "/api/v1/directories/{directory_id}/share-links"):  PermissionAction.CREATE,
+    ("GET",    "/api/v1/directories/{directory_id}/share-links"):  PermissionAction.VIEW,
+    ("GET",    "/api/v1/share-links/{token}"):                       PermissionAction.VIEW,
+    ("GET",    "/api/v1/share-links/{token}/download-zip"):         PermissionAction.VIEW,
+    ("PATCH",  "/api/v1/directories/{directory_id}/share-links/{link_id}"):  PermissionAction.UPDATE,
+    ("DELETE", "/api/v1/directories/{directory_id}/share-links/{link_id}"):  PermissionAction.DELETE,
     # ── Database backups (spec 36) ────────────
     # Deployment-scoped (no company_id), so every route is SuperAdmin-only
     # at the endpoint — this map is only the coarse pre-filter, and ADMIN
@@ -99,6 +106,7 @@ PUBLIC_PATH_PREFIXES: list[str] = [
     "/redoc",
     "/openapi.json",
     "/health",
+    "/api/v1/share-links",  # Public share link access endpoints
 ]
 
 

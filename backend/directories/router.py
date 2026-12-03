@@ -1,20 +1,30 @@
-from typing import List
+from datetime import datetime
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, status
-from sqlmodel import Session
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
+from sqlmodel import Session, select
 
 from core.database import get_session
 from core.dependencies import CurrentUser, require_permission
 from directories.models import (
+    Directory,
     DirectoryCreate,
     DirectoryNode,
     DirectoryRead,
-    DirectoryReadWithDocCount,
     DirectoryUpdate,
+    ShareLink,
+    ShareLinkCreate,
+    ShareLinkRead,
+    ShareLinkReadWithToken,
+    ShareLinkUpdate,
+    ShareLinkAction,
 )
 from directories.schemas import DirectoryMoveRequest
 from directories.service import DirectoryService
 from users.models import PermissionAction
+from audit.models import AuditAction, AuditModule
+from audit.service import AuditService
 
 router = APIRouter()
 
@@ -86,9 +96,7 @@ def create_directory(
     )
 
 
-@router.get(
-    "/{directory_id}", response_model=DirectoryRead, summary="Get directory by ID"
-)
+@router.get("/{directory_id}", response_model=DirectoryRead, summary="Get directory by ID")
 def get_directory(
     directory_id: int,
     current_user: CurrentUser,
@@ -109,9 +117,7 @@ def update_directory(
     current_user: CurrentUser,
     session: Session = Depends(get_session),
 ):
-    return DirectoryService(session).update_directory(
-        directory_id, payload, current_user
-    )
+    return DirectoryService(session).update_directory(directory_id, payload, current_user)
 
 
 @router.patch(
@@ -150,3 +156,160 @@ def delete_directory(
 ):
     """Directory must have no subdirectories and no active documents."""
     DirectoryService(session).delete_directory(directory_id, current_user)
+
+
+# ════════════════════════════════════════════════════════════════════════
+# Share Link Endpoints
+# ════════════════════════════════════════════════════════════════════════
+
+
+@router.post(
+    "/{directory_id}/share-links",
+    response_model=ShareLinkReadWithToken,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a secure share link for a directory",
+    dependencies=[Depends(require_permission(PermissionAction.CREATE))],
+)
+def create_share_link(
+    directory_id: int,
+    payload: ShareLinkCreate,
+    current_user: CurrentUser,
+    session: Session = Depends(get_session),
+):
+    """
+    Create a new secure share link for a directory.
+
+    Requires CREATE permission on the directory.
+    Returns the full share link including the token (only on creation).
+
+    - `expires_at`: ISO 8601 timestamp (nullable = no expiry)
+    - `max_downloads`: Max downloads allowed (nullable = unlimited)
+    - `password`: Optional password protection (bcrypt cost 12)
+    - `label`: User-friendly label
+    - `allowed_actions`: Allowed actions (view, download, download-zip)
+    """
+    result = DirectoryService(session).create_share_link(
+        directory_id=directory_id,
+        current_user=current_user,
+        expires_at=payload.expires_at,
+        max_downloads=payload.max_downloads,
+        password=payload.password,
+        label=payload.label,
+        allowed_actions=payload.allowed_actions,
+    )
+    return result
+
+
+@router.get(
+    "/{directory_id}/share-links",
+    response_model=List[ShareLinkRead],
+    summary="List share links for a directory",
+    dependencies=[Depends(require_permission(PermissionAction.VIEW))],
+)
+def list_share_links(
+    directory_id: int,
+    current_user: CurrentUser,
+    session: Session = Depends(get_session),
+):
+    """
+    List share links for a directory.
+
+    Requires VIEW permission on the directory.
+    Returns links with token masked (last 8 chars only).
+    """
+    result = DirectoryService(session).list_share_links(directory_id=directory_id, current_user=current_user)
+    return result
+
+
+@router.patch(
+    "/{directory_id}/share-links/{link_id}",
+    response_model=ShareLinkRead,
+    summary="Update share link settings",
+    dependencies=[Depends(require_permission(PermissionAction.UPDATE))],
+)
+def update_share_link(
+    directory_id: int,
+    link_id: int,
+    payload: ShareLinkUpdate,
+    current_user: CurrentUser,
+    session: Session = Depends(get_session),
+):
+    """
+    Update share link settings (extend expiry, toggle password, change allowed actions).
+
+    Requires UPDATE permission on the directory.
+    """
+    result = DirectoryService(session).update_share_link(
+        share_link_id=link_id,
+        current_user=current_user,
+        expires_at=payload.expires_at,
+        max_downloads=payload.max_downloads,
+        password=payload.password,
+        label=payload.label,
+        allowed_actions=payload.allowed_actions,
+        is_active=payload.is_active,
+    )
+    return result
+
+
+@router.delete(
+    "/{directory_id}/share-links/{link_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Revoke a share link",
+    dependencies=[Depends(require_permission(PermissionAction.DELETE))],
+)
+def revoke_share_link(
+    directory_id: int,
+    link_id: int,
+    current_user: CurrentUser,
+    session: Session = Depends(get_session),
+):
+    """
+    Revoke (deactivate) a share link.
+
+    Requires DELETE permission on the directory.
+    Setting is_active=false immediately invalidates the link.
+    """
+    DirectoryService(session).revoke_share_link(share_link_id=link_id, current_user=current_user)
+
+
+@router.get(
+    "/{directory_id}/download-zip",
+    summary="Download directory contents as ZIP",
+    dependencies=[Depends(require_permission(PermissionAction.VIEW))],
+)
+def download_directory_zip(
+    directory_id: int,
+    current_user: CurrentUser = None,
+    session: Session = Depends(get_session),
+):
+    """
+    Stream a ZIP archive of all documents in the directory and its subdirectories.
+    Requires VIEW permission and content access (not navigation-only).
+    """
+    buffer, filename, file_count, total_bytes = DirectoryService(session).download_directory_zip(
+        directory_id, current_user
+    )
+
+    # Audit log
+    if current_user:
+        AuditService(session).log_event(
+            action=AuditAction.DOWNLOAD_DIRECTORY_ZIP,
+            module=AuditModule.DIRECTORIES,
+            company_id=current_user.company_id,
+            user_id=current_user.id,
+            entity_name="directory",
+            entity_id=str(directory_id),
+            new_value={"file_count": file_count, "total_bytes": total_bytes},
+            description=f"Downloaded directory as ZIP ({file_count} files, {total_bytes} bytes)",
+        )
+
+    return StreamingResponse(
+        buffer,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-File-Count": str(file_count),
+            "X-Total-Bytes": str(total_bytes),
+        },
+    )

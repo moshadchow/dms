@@ -76,7 +76,7 @@ This is a **Document Management System (DMS)** with two main components:
   5. RBAC authorization
   6. Router endpoints
 - **Database**: SQLModel/ORM migrations via Alembic
-- **Key modules**: auth, users, documents, workflow, workflow-instances, signatures, memos, correspondence, categories, directories, storage, backups, db-backups, antivirus, company-profile, correspondence
+- **Key modules**: auth, users, documents, workflow, workflow-instances, signatures, memos, correspondence, categories, directories, storage, backups, db-backups, antivirus, company-profile, rag
 
 ### Frontend (`dms-app/`)
 
@@ -115,7 +115,7 @@ Frontend (React/Vite) → HTTPS → CORS → Rate Limit → Audit → RBAC → A
 - ESLint with React recommendations
 - Type checking is part of `npm run build`
 
-### File Organization (per AGENTS.md)
+### File Organization (per module)
 
 | Module | Typical Contents |
 |--------|-----------------|
@@ -175,42 +175,40 @@ Before declaring tests done, target a file/class but budget ~20 min for a full r
 
 ---
 
-## Important Notes (from AGENTS.md)
+## Critical Gotchas (from AGENTS.md)
 
 ### DB / Startup Invariant
 
-- `main.py`'s lifespan calls `create_db_and_tables()` when `DEBUG=True`, silently bypassing Alembic. It builds tables from SQLModel metadata only, so it will not apply column adds to existing tables. Production runs `DEBUG=false` + `alembic upgrade head` only.
+- `main.py`'s lifespan calls `create_db_and_tables()` when `DEBUG=True`, silently bypassing Alembic. It only builds tables from SQLModel metadata — **will not apply column adds to existing tables**. Production runs `DEBUG=false` + `alembic upgrade head` only.
 
 ### Enum Columns Migration Trap
 
-- A migration's `server_default` must use the enum's `.name` (UPPERCASE), not `.value`. SQLModel maps `field: SomeStrEnum` to `sa.Enum`, which writes *and* expects the member's name. lowercase defaults survive unnoticed until something inserts relying on the default.
+- Migration `server_default` must use the enum's `.name` (UPPERCASE), not `.value`. SQLModel maps `field: SomeStrEnum` to `sa.Enum`, which writes and expects the member's name. Lowercase defaults survive unnoticed until something inserts relying on the default.
 
-### Company Scoping (cross-cutting, easiest thing to break)
+### Company Scoping (cross-cutting, easiest to break)
 
-- `Company` is the tenancy boundary. `users`, `categories`, `correspondences` carry a `company_id` FK.
-- **ADMIN** is auto-scoped to `current_user.company_id`. Client-supplied `company_id` in payload is ignored, not rejected.
-- **SUPERADMIN** passes authorization guards but is denied at the service layer for mutations (403). It can only read, and needs an explicit `company_id` query param to scope.
-- `Company.short_name` is the storage namespace and must match `[A-Za-z0-9_-]+`; validated on every path build.
+- `Company` is the tenancy boundary; `users`, `categories`, `correspondences` have `company_id` FK.
+- **ADMIN** auto-scoped to `current_user.company_id`; client-supplied `company_id` ignored.
+- **SUPERADMIN** passes authorization guards but denied at service layer for mutations (403); reads need explicit `company_id` query param.
+- `Company.short_name` must match `[A-Za-z0-9_-]+`; used as storage namespace.
 
 ### RBAC: Two Layers
 
 1. `middleware/rbac.py` `ROUTE_PERMISSION_MAP` maps `(HTTP_METHOD, path_prefix)` → `PermissionAction`, matched by **longest prefix**.
 2. Per-endpoint `dependencies=[Depends(require_permission(PermissionAction.X))]` in the router.
 
-Do not invent permission verbs — the matrix is fixed at `view`, `download`, `create`, `update`, `delete`.
+Do not invent permission verbs — matrix is fixed: `view`, `download`, `create`, `update`, `delete`.
 
 ### Auth & User Injection
 
-- `core/dependencies.py` provides `CurrentUser`, `AdminUser`, `AdminOnlyUser`, `SuperAdminUser`, `require_permission`.
+- `core/dependencies.py` provides: `CurrentUser`, `AdminUser`, `AdminOnlyUser`, `SuperAdminUser`, `require_permission`.
 - JWT access + refresh via `core/security.py`; `main.py` rewrites OpenAPI security to plain `HTTPBearer`.
 
 ### Audit Trail
 
 - `AuditService.log_event()` in `audit/service.py` is the single audit sink. Opens its own `Session(engine)` so logs commit even when caller rolls back, and never raises. Call it after every significant mutation in a service. Audit records are immutable.
 
-### Directory Navigation Access
-
-Three tiers (do not collapse them):
+### Directory Navigation Access (three tiers — do not collapse)
 
 - **Direct access** (`ensure_directory_access`, `ensure_category_access`): Required for ALL writes and document detail/view/download.
 - **Navigation access** (`can_navigate_directory` / `ensure_directory_read_access`): Read-only traversal of a parent with ≥1 accessible descendant.
@@ -227,27 +225,117 @@ Non-admin denials return **404, not 403** (oracle avoidance).
 ### Rate Limiting (spec 31)
 
 - In-process token buckets per `(rule, client_ip)` (no Redis; single uvicorn worker).
-- Rules: `auth` = 10/requests/window on `/api/v1/auth/login`, `default` = 600/requests/window on `/api/v1`.
+- Rules: `auth` = 10 req/window on `/api/v1/auth/login`, `default` = 600 req/window on `/api/v1`.
 - Skips `OPTIONS`, anything outside `/api/v1` (`/health`, `/docs`), and everything when `RATE_LIMIT_ENABLED=false`.
 - Rejection = **429 + `Retry-After` + JSON `detail`**.
 
 ### Azure AD
 
-- Company-scoped and database-driven — no global `.env` fallback.
+- Company-scoped and database-driven — **no global `.env` fallback**.
 - Config lives on `Company` (`azure_client_id`, `azure_client_secret`, `azure_tenant_id`, `azure_enabled`, `azure_default_role_name`).
 - Managed via `/api/v1/companies/{id}/azure-config` (secret is write-only).
 - `GET /azure/login?company_id=<id>` requires the company and validates it server-side.
 
-### Deploy
+### Test Notes
 
-- Production is **not** Docker: `dms-backend.service` (systemd unit, uvicorn on 127.0.0.1:8000) + `dms.conf` (nginx TLS terminating).
-- `docker-compose.yml` is stale — it builds `./backend` and `./frontend`, which do not exist.
-- **Production Docker Compose**: `compose.prod.yaml` — fixed production compose file (removed undefined redis service, added `document_storage` volume for uploads, added `gunicorn` to requirements). Uses `env_file: .env.prod`.
-- **Docker Swarm**: `compose.prod.swarm.yaml` — Swarm-mode compose with secrets-based configuration and overlay network. Requires external secrets for database_url, jwt secrets, and gunicorn_workers.
+- Tests use SQLite in-memory (`sqlite://` + `StaticPool`).
+- `conftest.py` patches multiple modules' `engine` at import time: `core.database`, `middleware.rbac`, `middleware.audit`, `notifications.tasks`, `backups.scheduler`, `db_backups.scheduler`.
+- Schedulers and rate limiting are disabled in tests via monkeypatched settings.
+- SMTP is disabled in tests (`SMTP_HOST=""`).
+- `pg_dump` path pointed at non-existent binary; tests that need a dump monkeypatch `db_backups.service._run_pg_dump`.
+
+---
+
+## RAG (Retrieval-Augmented Generation) - Spec 38
+
+### Backend (`backend/rag/`)
+
+| File | Purpose |
+|------|---------|
+| `router.py` | 3 endpoints: `POST /rag/query`, `GET /rag/history`, `DELETE /rag/history/{id}` |
+| `schemas.py` | Request/response models (RagQueryRequest, RagQueryResponse, RagSource) |
+| `models.py` | SQLModel tables: `RagQuery` (history), `DocumentChunk` (FAISS vectors) |
+| `service.py` | Main orchestration - query execution, history, document indexing |
+| `index_service.py` | FAISS index management with in-memory caching, fingerprint-based invalidation |
+| `graph.py` | LangGraph compilation with `rag_tool` for authorized retrieval |
+| `provider.py` | Google API key validation (never exposes keys) |
+
+### Key Features
+
+1. **Company-scoped isolation** - Each company has its own FAISS index at `RAG_INDEX_ROOT/{short_name}/`
+2. **Authorization-aware retrieval** - Uses existing DMS access controls:
+   - Category grants (`UserCategoryLink`)
+   - Directory grants (including ancestor traversal)
+   - User-level restrictions (`DocumentUserLevelLink`)
+3. **Embedding fingerprinting** - Prevents mixing vectors from different models/providers
+4. **Caching** - In-memory FAISS cache keyed by `(company_id, embedding_fingerprint)`
+5. **Safe error handling**:
+   - Empty retrieval → "I could not find an answer..." fallback
+   - Provider failures → 503 (never exposes keys/stack traces)
+   - Blank API key → 503 config error
+6. **Document indexing** - Auto-indexes PDF documents on upload (via `index_document` in service)
+
+### Frontend (`dms-app/src/pages/RagChatPage.tsx`)
+
+- Clean chat interface with message bubbles
+- Example questions to get started
+- Source citations with links to documents (`/documents/{id}`)
+- Loading spinner, error handling with retry button
+- Privacy notice: "Answers use only documents you can access"
+
+### Configuration (`backend/core/config.py`)
+
+```python
+RAG_INDEX_ROOT: str = "rag_index_data"
+GOOGLE_API_KEY: str = ""                    # Must be set in .env
+RAG_EMBEDDING_PROVIDER: str = "google"
+RAG_CHAT_MODEL: str = "gemini-3.8-flash"
+RAG_EMBEDDING_MODEL: str = "gemini-embedding-2"
+RAG_RETRIEVAL_FETCH_K: int = 20            # Over-fetch for authorization filtering
+RAG_RETRIEVAL_FINAL_K: int = 4             # Final context documents
+RAG_CHUNK_SIZE: int = 1000
+RAG_CHUNK_OVERLAP: int = 200
+RAG_MAX_EXTRACTION_CHARS: int = 200000
+RAG_MAX_CHUNKS_PER_DOC: int = 500
+RAG_CONTEXT_MAX_CHARS: int = 2000
+```
+
+### Tests (`backend/tests/test_rag.py`)
+
+Comprehensive test suite covering:
+- Model/fingerprint configuration
+- Company isolation (other-company docs never contribute)
+- Access control (category/directory grants, user levels)
+- Empty retrieval → no-answer fallback without LLM call
+- Provider failures → 503
+- Cache reuse (avoids repeated disk loads)
+- API key handling (empty, AQ.*, AIza.* prefixes)
+- Index persistence/staleness detection
+
+---
+
+## Deployment
+
+**Production is not Docker**: `dms-backend.service` (systemd unit, uvicorn on 127.0.0.1:8000) + `dms.conf` (nginx TLS terminating).
+
+- `docker-compose.yml` is **stale** — builds `./backend` and `./frontend` which do not exist.
+- **Production Docker Compose**: `compose.prod.yaml` — fixed production compose file. Uses `env_file: .env.prod`.
+- **Docker Swarm**: `compose.prod.swarm.yaml` — Swarm-mode compose with secrets-based configuration and overlay network. Requires external secrets for `database_url`, `jwt_secret_key`, `gunicorn_workers`.
 - TLS via Let's Encrypt/bootstrap with `scripts/tls/install_tls.sh`.
+- Manual deploy script: `deploy.sh` (run on server, does git reset --hard, migrations, gunicorn restart).
 
-### Commits
+---
 
-- Short imperative subjects in the repo's existing style (e.g. `Implemented Reply correspondence lifecycle-v1`).
+## Commits
+
+- Short imperative subjects in repo's existing style (e.g. `Implemented Reply correspondence lifecycle-v1`).
 - End git commit messages with: `Co-Authored-By: Claude Code <noreply@anthropic.com>`
 - End pull request descriptions with: `🤖 Generated with [Claude Code](https://claude.com/claude-code)`
+
+---
+
+## Environment Files
+
+- `.env.example` - Documents required variables (currently only `GOOGLE_API_KEY`, `RAG_CHAT_MODEL`, `RAG_EMBEDDING_MODEL`)
+- `.env` - Local development overrides
+- Settings loaded from: repo root `.env` → app root `.env` → working dir `.env` (pydantic-settings priority)

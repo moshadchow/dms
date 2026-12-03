@@ -51,4 +51,24 @@ export const directoriesApi = {
   delete: async (id: number): Promise<void> => {
     await apiClient.delete(`/directories/${id}`)
   },
+
+  downloadAsZip: async (id: number, directoryName: string): Promise<void> => {
+    const res = await apiClient.get(`/directories/${id}/download-zip`, {
+      responseType: 'blob',
+    })
+    const blob = res.data as Blob
+    if (blob.type === 'application/json') {
+      const text = await blob.text()
+      const json = JSON.parse(text)
+      throw new Error(json.detail || 'Download failed')
+    }
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${directoryName}.zip`
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+  },
 }

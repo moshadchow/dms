@@ -87,6 +87,16 @@ export default function DirectoryTree({ categoryId, tree, onRefresh }: Props) {
     }
   }
 
+  const handleDownloadAsZip = async (node: DirectoryNode) => {
+    try {
+      await directoriesApi.downloadAsZip(node.id, node.name)
+      toast.success(`Downloading ${node.name}.zip`)
+    } catch (error) {
+      const msg = getErrorMessage(error)
+      toast.error(msg, { duration: 6000 })
+    }
+  }
+
   // ── Render ────────────────────────────────────────────────────────
   // NOTE: modals are ALWAYS rendered at the bottom regardless of tree state.
   // The early-return pattern was the bug — it skipped the modal JSX.
@@ -186,6 +196,16 @@ export default function DirectoryTree({ categoryId, tree, onRefresh }: Props) {
                 </button>
               </>
             )}
+            <div style={{ height: '1px', backgroundColor: 'var(--bg)', margin: '0.2rem 0' }} />
+            <button
+              onClick={() => { handleDownloadAsZip(contextMenu.node); setContextMenu(null) }}
+              style={ctxItemStyle}
+              disabled={contextMenu.node.navigation_only}
+              title={contextMenu.node.navigation_only ? 'Navigation only — no file access' : ''}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              Download as ZIP
+            </button>
           </div>
         </>
       )}

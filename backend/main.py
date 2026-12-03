@@ -12,7 +12,8 @@ from backups.scheduler   import start_scheduler, stop_scheduler
 from categories.router   import router as categories_router
 from core.config         import settings
 from core.database       import create_db_and_tables
-from directories.router  import router as directories_router
+from directories.router      import router as directories_router
+from directories.share_router import router as share_links_router
 from documents.router    import router as documents_router
 from memos.router        import router as memos_router
 from middleware.audit    import audit_middleware
@@ -139,6 +140,7 @@ app.include_router(auth_router,        prefix=f"{API}/auth",        tags=["Auth"
 app.include_router(users_router,       prefix=f"{API}/users",       tags=["Users"])
 app.include_router(categories_router,  prefix=f"{API}/categories",  tags=["Categories"])
 app.include_router(directories_router, prefix=f"{API}/directories", tags=["Directories"])
+app.include_router(share_links_router, prefix=f"{API}/share-links", tags=["Share Links"])
 app.include_router(documents_router,   prefix=f"{API}/documents",   tags=["Documents"])
 app.include_router(user_levels_router, prefix=f"{API}/user-levels", tags=["User Levels"])
 app.include_router(audit_router,       prefix=f"{API}/audit-logs",  tags=["Audit Trail"])

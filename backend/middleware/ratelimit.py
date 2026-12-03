@@ -47,7 +47,7 @@ logger = logging.getLogger("dms.ratelimit")
 
 # Outside /api/v1 these are redundant with the prefix check, but they document
 # the contract (same list as the audit middleware's skip set).
-_SKIP_PREFIXES = ("/health", "/docs", "/redoc", "/openapi.json")
+_SKIP_PREFIXES = ("/health", "/docs", "/redoc", "/openapi.json", "/api/v1/share-links")
 
 _API_PREFIX = "/api/v1"
 _AUTH_LOGIN_PREFIX = "/api/v1/auth/login"

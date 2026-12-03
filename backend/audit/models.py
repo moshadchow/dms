@@ -50,6 +50,11 @@ class AuditAction(str, Enum):
     RENAME_DIRECTORY = "rename_directory"
     DELETE_DIRECTORY = "delete_directory"
     MOVE_DIRECTORY = "move_directory"
+    DOWNLOAD_DIRECTORY_ZIP = "download_directory_zip"
+    CREATE_SHARE_LINK = "create_share_link"
+    UPDATE_SHARE_LINK = "update_share_link"
+    REVOKE_SHARE_LINK = "revoke_share_link"
+    ACCESS_SHARE_LINK = "access_share_link"
 
     # Administration
     CREATE_CATEGORY = "create_category"

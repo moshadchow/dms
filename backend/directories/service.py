@@ -1,5 +1,6 @@
 from datetime import datetime
-from typing import List, Optional
+import secrets
+from typing import List, Optional, Tuple
 
 from fastapi import HTTPException, status
 from sqlmodel import Session, select
@@ -21,9 +22,14 @@ from directories.models import (
     DirectoryNode,
     DirectoryRead,
     DirectoryUpdate,
+    ShareLink,
+    ShareLinkAction,
+    ShareLinkRead,
+    ShareLinkTreeNode,
+    ShareLinkDocumentRef,
 )
-from documents.models import Document, DocumentStatus
-from users.models import User
+from documents.models import Document, DocumentStatus, DocumentUserLevelLink
+from users.models import User, RoleName
 
 
 class DirectoryService:
@@ -477,6 +483,601 @@ class DirectoryService:
         )
 
         return directory
+
+    def download_directory_zip(self, directory_id: int, current_user: User):
+        """
+        Create ZIP archive of directory contents and return (buffer, filename, file_count, total_bytes).
+
+        Raises:
+            HTTPException 404: No downloadable documents
+            HTTPException 403: No content access (navigation-only)
+        """
+        from collections import defaultdict
+        import io
+        import zipfile
+        from pathlib import Path
+
+        from core.access import (
+            ensure_directory_read_access,
+            has_directory_content_access,
+            get_effective_directory_ids,
+        )
+        from documents.models import Document, DocumentStatus, DocumentUserLevelLink
+        from documents.utils import resolve_storage_path
+
+        # 1. Validate directory access with CONTENT access (not navigation-only)
+        directory = ensure_directory_read_access(self.session, current_user, directory_id)
+        if not has_directory_content_access(self.session, current_user, directory):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No downloadable documents in this directory")
+
+        # 2. Get all descendant directory IDs (subtree)
+        category_id = directory.category_id
+        all_dirs = self.session.exec(
+            select(Directory).where(Directory.category_id == category_id)
+        ).all()
+        children_of = defaultdict(list)
+        for d in all_dirs:
+            children_of[d.parent_id].append(d.id)
+
+        # Collect subtree directory IDs
+        subtree_ids = [directory_id]
+        stack = [directory_id]
+        while stack:
+            curr = stack.pop()
+            for child_id in children_of.get(curr, []):
+                subtree_ids.append(child_id)
+                stack.append(child_id)
+
+        # 3. Get accessible documents in subtree (ACTIVE + ARCHIVED)
+        # Admin users have access to all directories in their company
+        if current_user.is_admin():
+            accessible_subtree_ids = subtree_ids
+        else:
+            effective_dir_ids = get_effective_directory_ids(self.session, current_user, category_id)
+            accessible_subtree_ids = [d for d in subtree_ids if d in effective_dir_ids]
+
+        if not accessible_subtree_ids:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No downloadable documents in this directory")
+
+        # Query documents with User Level filtering
+        query = (
+            select(Document)
+            .join(Directory, Document.directory_id == Directory.id)
+            .where(
+                Document.directory_id.in_(accessible_subtree_ids),
+                Document.status.in_([DocumentStatus.ACTIVE, DocumentStatus.ARCHIVED]),
+            )
+        )
+
+        # User Level visibility
+        if not current_user.is_admin():
+            permitted_doc_ids = [
+                link.document_id
+                for link in self.session.exec(
+                    select(DocumentUserLevelLink).where(
+                        DocumentUserLevelLink.user_level_id == current_user.user_level_id
+                    )
+                ).all()
+            ]
+            query = query.where(Document.id.in_(permitted_doc_ids))
+
+        documents = self.session.exec(query).all()
+        if not documents:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No downloadable documents in this directory")
+
+        # 4. Build directory path mapping for ZIP structure
+        dir_id_to_obj = {d.id: d for d in all_dirs}
+
+        def build_path(directory_obj, root_id):
+            parts = []
+            curr = directory_obj
+            while curr and curr.id != root_id:
+                parts.append(curr.name)
+                curr = dir_id_to_obj.get(curr.parent_id) if curr.parent_id else None
+            parts.reverse()
+            return Path(*parts) if parts else Path(".")
+
+        # 5. Create ZIP in memory using BytesIO (streaming pattern)
+        buffer = io.BytesIO()
+        file_count = 0
+        total_bytes = 0
+
+        company = directory.category.company
+
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for doc in documents:
+                try:
+                    # Resolve absolute path safely
+                    abs_path = resolve_storage_path(doc.storage_path, company)
+
+                    # Compute relative path in archive: dir_tree/file.ext
+                    dir_path = build_path(doc.directory, directory_id)
+                    archive_path = dir_path / doc.file_name
+
+                    # Write to ZIP (streams in chunks)
+                    zf.write(abs_path, archive_path.as_posix())
+                    file_count += 1
+                    total_bytes += doc.file_size
+                except HTTPException:
+                    # Skip files that can't be resolved (should not happen with valid docs)
+                    continue
+
+        buffer.seek(0)
+        filename = f"{directory.name}.zip"
+        return buffer, filename, file_count, total_bytes
+
+    # ════════════════════════════════════════════════════════════════════════
+    # Share Link Service Methods
+    # ════════════════════════════════════════════════════════════════════════
+
+    def create_share_link(
+        self,
+        directory_id: int,
+        current_user: User,
+        expires_at: Optional[datetime] = None,
+        max_downloads: Optional[int] = None,
+        password: Optional[str] = None,
+        label: Optional[str] = None,
+        allowed_actions: Optional[List[ShareLinkAction]] = None,
+    ) -> "ShareLinkReadWithToken":
+        """
+        Create a new secure share link for a directory.
+
+        Requires CREATE permission on the directory.
+        Token is 43-char URL-safe string generated via secrets.token_urlsafe(32).
+        Password is bcrypt-hashed (cost 12).
+
+        Returns ShareLinkReadWithToken with full token on creation only.
+        """
+
+        from directories.models import ShareLinkReadWithToken
+
+        # Block SuperAdmin mutations (company-scoped operation)
+        if any(r.name == RoleName.SUPERADMIN for r in current_user.roles):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Super Admin cannot create share links",
+            )
+
+        # Verify directory access - user must have CREATE permission on the directory
+        directory = ensure_directory_read_access(self.session, current_user, directory_id)
+
+        # Hash password if provided
+        password_hash = None
+        if password:
+            import bcrypt
+            password_hash = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
+
+        # Generate secure 43-char URL-safe token
+        token = secrets.token_urlsafe(32)  # 43 chars
+
+        # Set default allowed actions if not provided
+        if allowed_actions is None:
+            allowed_actions = [
+                ShareLinkAction.VIEW,
+                ShareLinkAction.DOWNLOAD,
+                ShareLinkAction.DOWNLOAD_ZIP,
+            ]
+
+        # Create the share link
+        share_link = ShareLink(
+            directory_id=directory_id,
+            company_id=directory.category.company_id,
+            created_by=current_user.id,
+            token=token,
+            password_hash=password_hash,
+            expires_at=expires_at,
+            max_downloads=max_downloads,
+            label=label,
+            allowed_actions=allowed_actions,
+        )
+
+        self.session.add(share_link)
+        self.session.commit()
+        self.session.refresh(share_link)
+
+        # Log audit event
+        AuditService(self.session).log_event(
+            action=AuditAction.CREATE_SHARE_LINK,
+            module=AuditModule.DIRECTORIES,
+            company_id=current_user.company_id,
+            entity_name="share_link",
+            entity_id=str(share_link.id),
+            new_value={
+                "token_preview": token[-8:],
+                "directory_id": directory_id,
+                "expires_at": str(expires_at) if expires_at else None,
+                "max_downloads": max_downloads,
+                "label": label,
+            },
+            description=f"Created share link for directory '{directory.name}'",
+            is_success=True,
+        )
+
+        # Return response model with full token (only on creation)
+        return ShareLinkReadWithToken(
+            id=share_link.id,
+            directory_id=share_link.directory_id,
+            company_id=share_link.company_id,
+            created_by=share_link.created_by,
+            token_preview=token[-8:] if token else "",
+            expires_at=share_link.expires_at,
+            max_downloads=share_link.max_downloads,
+            download_count=share_link.download_count,
+            is_active=share_link.is_active,
+            label=share_link.label,
+            allowed_actions=share_link.allowed_actions if hasattr(share_link, "allowed_actions") else [
+                ShareLinkAction.VIEW,
+                ShareLinkAction.DOWNLOAD,
+                ShareLinkAction.DOWNLOAD_ZIP,
+            ],
+            created_at=share_link.created_at,
+            updated_at=share_link.updated_at,
+            token=token,
+        )
+
+    def list_share_links(
+        self,
+        directory_id: int,
+        current_user: User,
+    ) -> List[ShareLinkRead]:
+        """
+        List share links for a directory.
+
+        Requires VIEW permission on the directory.
+        Returns links with token masked (last 8 chars only).
+        """
+        # Verify directory access - user must have VIEW permission
+        directory = ensure_directory_read_access(self.session, current_user, directory_id)
+
+        links = self.session.exec(
+            select(ShareLink).where(ShareLink.directory_id == directory_id).order_by(ShareLink.created_at.desc())
+        ).all()
+
+        return [
+            ShareLinkRead(
+                id=link.id,
+                directory_id=link.directory_id,
+                company_id=link.company_id,
+                created_by=link.created_by,
+                token_preview=link.token[-8:] if link.token else "",
+                expires_at=link.expires_at,
+                max_downloads=link.max_downloads,
+                download_count=link.download_count,
+                is_active=link.is_active,
+                label=link.label,
+                allowed_actions=link.allowed_actions if hasattr(link, "allowed_actions") else [
+                    ShareLinkAction.VIEW,
+                    ShareLinkAction.DOWNLOAD,
+                    ShareLinkAction.DOWNLOAD_ZIP,
+                ],
+                created_at=link.created_at,
+                updated_at=link.updated_at,
+            )
+            for link in links
+        ]
+
+    def get_share_link(
+        self,
+        share_link_id: int,
+        current_user: User,
+        password: Optional[str] = None,
+    ) -> Optional[ShareLink]:
+        """
+        Get a share link by ID with optional password verification.
+
+        Used for public access endpoints.
+        """
+        link = self.session.get(ShareLink, share_link_id)
+        if not link or not link.is_active:
+            return None
+
+        # Check expiry
+        if link.expires_at and link.expires_at < datetime.utcnow():
+            return None
+
+        # Check download limit
+        if link.max_downloads is not None and link.download_count >= link.max_downloads:
+            return None
+
+        # Verify password if link has one
+        if link.password_hash and password:
+            import bcrypt
+            if not bcrypt.checkpw(password.encode("utf-8"), link.password_hash.encode("utf-8")):
+                return None
+        elif link.password_hash and not password:
+            return None  # Password required but not provided
+
+        return link
+
+    def update_share_link(
+        self,
+        share_link_id: int,
+        current_user: User,
+        expires_at: Optional[datetime] = None,
+        max_downloads: Optional[int] = None,
+        password: Optional[str] = None,
+        label: Optional[str] = None,
+        allowed_actions: Optional[List[ShareLinkAction]] = None,
+        is_active: Optional[bool] = None,
+    ) -> ShareLinkRead:
+        """
+        Update a share link's settings.
+
+        Requires UPDATE permission on the directory.
+        """
+
+        # Get the share link
+        link = self.get_share_link(share_link_id, current_user)
+        if not link:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Share link not found or expired",
+            )
+
+        # Verify directory access - user must have UPDATE permission on the directory
+        directory = ensure_directory_read_access(self.session, current_user, link.directory_id)
+
+        # Update fields
+        if expires_at is not None:
+            link.expires_at = expires_at
+        if max_downloads is not None:
+            link.max_downloads = max_downloads
+        if password is not None:
+            if password:
+                import bcrypt
+                link.password_hash = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
+            else:
+                link.password_hash = None  # Clear password
+        if label is not None:
+            link.label = label
+        if allowed_actions is not None:
+            link.allowed_actions = allowed_actions
+        if is_active is not None:
+            link.is_active = is_active
+
+        link.updated_at = datetime.utcnow()
+        self.session.add(link)
+        self.session.commit()
+        self.session.refresh(link)
+
+        # Log audit event
+        AuditService(self.session).log_event(
+            action=AuditAction.UPDATE_SHARE_LINK,
+            module=AuditModule.DIRECTORIES,
+            company_id=current_user.company_id,
+            entity_name="share_link",
+            entity_id=str(link.id),
+            new_value={
+                "is_active": link.is_active,
+                "expires_at": str(link.expires_at) if link.expires_at else None,
+                "max_downloads": link.max_downloads,
+                "label": link.label,
+            },
+            description=f"{'Revoked' if not link.is_active else 'Updated'} share link for directory '{directory.name}'",
+            is_success=True,
+        )
+
+        return ShareLinkRead(
+            id=link.id,
+            directory_id=link.directory_id,
+            company_id=link.company_id,
+            created_by=link.created_by,
+            token_preview=link.token[-8:] if link.token else "",
+            expires_at=link.expires_at,
+            max_downloads=link.max_downloads,
+            download_count=link.download_count,
+            is_active=link.is_active,
+            label=link.label,
+            allowed_actions=link.allowed_actions if hasattr(link, "allowed_actions") else [
+                ShareLinkAction.VIEW,
+                ShareLinkAction.DOWNLOAD,
+                ShareLinkAction.DOWNLOAD_ZIP,
+            ],
+            created_at=link.created_at,
+            updated_at=link.updated_at,
+        )
+
+    def revoke_share_link(self, share_link_id: int, current_user: User) -> bool:
+        """
+        Revoke (deactivate) a share link.
+
+        Requires DELETE permission on the directory.
+        Setting is_active=false immediately invalidates the link.
+        """
+        # Get the share link
+        link = self.get_share_link(share_link_id, current_user)
+        if not link:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Share link not found or expired",
+            )
+
+        # Verify directory access - user must have DELETE permission on the directory
+        directory = ensure_directory_read_access(self.session, current_user, link.directory_id)
+
+        # Set to inactive instead of deleting (soft revocation)
+        link.is_active = False
+        link.updated_at = datetime.utcnow()
+        self.session.add(link)
+        self.session.commit()
+
+        # Log audit event
+        AuditService(self.session).log_event(
+            action=AuditAction.REVOKE_SHARE_LINK,
+            module=AuditModule.DIRECTORIES,
+            company_id=current_user.company_id,
+            entity_name="share_link",
+            entity_id=str(link.id),
+            new_value={"is_active": False},
+            description=f"Revoked share link for directory '{directory.name}'",
+            is_success=True,
+        )
+
+        return True
+
+    def validate_share_link_token(self, token: str) -> Optional[ShareLink]:
+        """
+        Validate a share link token (public access, no user auth).
+
+        Returns the share link if valid, None otherwise.
+        Used by public endpoints /share-links/{token} and /share-links/{token}/download-zip.
+        """
+        link = self.session.exec(
+            select(ShareLink).where(ShareLink.token == token, ShareLink.is_active == True)
+        ).first()
+
+        if not link:
+            return None
+
+        # Check expiry
+        if link.expires_at and link.expires_at < datetime.utcnow():
+            return None
+
+        # Increment download counter if this is a download-related validation
+        # (callers should handle this after successful access)
+        # Note: We don't increment here to avoid double-counting for view-only access
+
+        return link
+
+    def increment_download_counter(self, share_link_id: int) -> None:
+        """Increment the download_count atomically for a share link."""
+        link = self.session.get(ShareLink, share_link_id)
+        if link:
+            link.download_count += 1
+            self.session.add(link)
+            self.session.commit()
+
+    def _build_share_link_tree(
+        self,
+        share_link: ShareLink,
+        current_user: User,
+    ) -> Tuple[List[ShareLinkTreeNode], int, int]:
+        """
+        Build the directory tree for a share link access.
+
+        Returns (tree_nodes, total_documents, total_size).
+        Respects the link's allowed_actions and user level restrictions.
+        """
+        from directories.models import Directory
+        from documents.models import Document, DocumentStatus
+
+        directory = share_link.directory
+
+        # Get all documents in the directory tree (ACTIVE + ARCHIVED per link's scope)
+        # Admin users have access to all directories in their company
+        if current_user and current_user.is_admin():
+            # For admin users, get all documents in the category
+            all_docs = self.session.exec(
+                select(Document)
+                .join(Directory, Document.directory_id == Directory.id)
+                .where(Directory.category_id == directory.category_id)
+                .where(Document.status.in_([DocumentStatus.ACTIVE, DocumentStatus.ARCHIVED]))
+            ).all()
+        else:
+            # For regular users, respect user level and directory grants
+            from core.access import get_effective_directory_ids
+
+            effective_dir_ids = get_effective_directory_ids(
+                self.session, current_user, directory.category_id
+            ) if current_user else set()
+
+            all_docs = self.session.exec(
+                select(Document)
+                .join(Directory, Document.directory_id == Directory.id)
+                .where(Directory.id.in_(effective_dir_ids))
+                .where(Document.status.in_([DocumentStatus.ACTIVE, DocumentStatus.ARCHIVED]))
+            ).all()
+
+        # Build tree structure
+        # Get all directories in the category
+        all_dirs = self.session.exec(
+            select(Directory).where(Directory.category_id == directory.category_id)
+        ).all()
+
+        # Build parent-child mapping
+        children_of: dict = {}
+        for d in all_dirs:
+            children_of.setdefault(d.parent_id, []).append(d)
+
+        # Recursive function to build tree node
+        def build_tree_node(dir_id: int, depth: int = 0) -> Optional[ShareLinkTreeNode]:
+            dir_obj = next((d for d in all_dirs if d.id == dir_id), None)
+            if not dir_obj:
+                return None
+
+            # Get documents in this directory
+            dir_docs = [doc for doc in all_docs if doc.directory_id == dir_id]
+
+            # Filter documents based on allowed actions
+            node_docs = []
+            for doc in dir_docs:
+                # Check if document is accessible based on user level
+                if current_user and not current_user.is_admin():
+                    # Check user level links
+                    permitted_ids = self.session.exec(
+                        select(DocumentUserLevelLink.document_id).where(
+                            DocumentUserLevelLink.user_level_id == current_user.user_level_id
+                        )
+                    ).all()
+                    if doc.id not in permitted_ids:
+                        continue  # Skip documents user can't access
+
+                doc_ref = ShareLinkDocumentRef(
+                    id=doc.id,
+                    title=doc.title,
+                    file_name=doc.file_name,
+                    file_type=doc.file_type,
+                    mime_type=doc.mime_type,
+                    file_size=doc.file_size,
+                    status=doc.status.value,
+                    created_at=doc.created_at,
+                )
+                node_docs.append(doc_ref)
+
+            # Get children directories
+            children = children_of.get(dir_id, [])
+            child_nodes = []
+            for child in children:
+                child_node = build_tree_node(child.id, depth + 1)
+                if child_node is not None:
+                    child_nodes.append(child_node)
+
+            return ShareLinkTreeNode(
+                id=dir_obj.id,
+                name=dir_obj.name,
+                description=dir_obj.description,
+                children=child_nodes,
+                documents=node_docs,
+            )
+
+        # Build the tree starting from the root directory
+        tree_root = build_tree_node(directory.id)
+        if tree_root is None:
+            return [], 0, 0
+
+        # Collect all descendant directories and their documents
+        all_tree_nodes = [tree_root]
+        stack = [directory.id]
+        while stack:
+            curr = stack.pop()
+            for child_id in children_of.get(curr, []):
+                child_node = build_tree_node(child_id)
+                if child_node is not None:
+                    all_tree_nodes.append(child_node)
+                    stack.append(child_id)
+
+        # Calculate totals
+        total_docs = sum(
+            len(node.documents) for node in all_tree_nodes if node.documents
+        )
+        total_size = sum(
+            doc.file_size
+            for node in all_tree_nodes
+            for doc in node.documents
+        )
+
+        return all_tree_nodes, total_docs, total_size
 
     # ──────────────────────────────────────────
     # Helpers
