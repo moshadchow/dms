@@ -882,3 +882,126 @@ def test_load_index_returns_none_when_no_chunks(monkeypatch, tmp_path, session):
     monkeypatch.setattr(isvc.RagIndexService, "_embeddings", _fail)
 
     assert RagIndexService(session).load_index(company.id, company.short_name) is None
+
+
+def test_quota_exhaustion_returns_none_not_crash(monkeypatch, tmp_path, session, google_patched):
+    """A quota exhaustion error during index rebuild should return None, not crash."""
+    from langchain_google_genai._common import GoogleGenerativeAIError
+
+    monkeypatch.setattr(settings, "RAG_INDEX_ROOT", str(tmp_path))
+
+    company = Company(
+        company_id="QUOTA", full_name="Quota Co", short_name="QUOTA", is_active=True
+    )
+    session.add(company)
+    session.flush()
+
+    # Add a document with chunks
+    user_level = UserLevel(name="High", description="High", is_active=True)
+    session.add(user_level)
+    session.flush()
+    category = Category(
+        name="Finance", is_active=True, company_id=company.id, created_by=1
+    )
+    session.add(category)
+    session.flush()
+    directory = Directory(
+        name="Root", category_id=category.id, parent_id=None, created_by=1
+    )
+    session.add(directory)
+    session.flush()
+    doc = Document(
+        title="Test Doc",
+        directory_id=directory.id,
+        uploaded_by=1,
+        file_name="test.pdf",
+        file_type=FileType.PDF,
+        mime_type="application/pdf",
+        file_size=128,
+        storage_path="test.pdf",
+        status=DocumentStatus.ACTIVE,
+    )
+    session.add(doc)
+    session.flush()
+    session.add(
+        DocumentChunk(
+            document_id=doc.id,
+            company_id=company.id,
+            chunk_index=0,
+            content="test chunk content",
+            content_hash="0" * 64,
+            source_page=1,
+        )
+    )
+    session.commit()
+
+    import rag.index_service as isvc
+
+    # Make embeddings raise a quota error
+    def failing_embeddings(*args, **kwargs):
+        raise GoogleGenerativeAIError("RESOURCE_EXHAUSTED: Quota exceeded")
+
+    monkeypatch.setattr(isvc.RagIndexService, "_embeddings", failing_embeddings)
+
+    isvc._INDEX_CACHE.clear()
+
+    # load_index should return None, not crash
+    result = RagIndexService(session).load_index(company.id, company.short_name)
+    assert result is None, "load_index should return None on quota error, not crash"
+
+    # Cache should be cleared after failure
+    fingerprint = f"google:models/test-model"  # any fingerprint
+    assert isvc._cache_get(company.id, fingerprint) is None
+
+
+def test_quota_exhaustion_returns_no_answer_in_query(monkeypatch, session, google_patched):
+    """A quota exhaustion during RAG query should return no-answer response, not 500."""
+    from langchain_google_genai._common import GoogleGenerativeAIError
+
+    llm = google_patched["llm"]
+    user_level = UserLevel(name="High", description="High", is_active=True)
+    session.add(user_level)
+    session.flush()
+    company, user, doc = _make_accessible_doc(
+        session, "Quota Test Doc", "test content for quota", user_level
+    )
+
+    # Add a chunk so the system needs to call embeddings
+    session.add(
+        DocumentChunk(
+            document_id=doc.id,
+            company_id=company.id,
+            chunk_index=0,
+            content="test chunk content",
+            content_hash="0" * 64,
+            source_page=1,
+        )
+    )
+    session.commit()
+
+    import rag.index_service as isvc
+
+    isvc._INDEX_CACHE.clear()
+
+    # Make embeddings raise a quota error
+    def failing_embeddings(*args, **kwargs):
+        raise GoogleGenerativeAIError("RESOURCE_EXHAUSTED: Quota exceeded")
+
+    monkeypatch.setattr(isvc.RagIndexService, "_embeddings", failing_embeddings)
+
+    # Clear any existing index files to force rebuild
+    d = _company_dir(company.short_name)
+    if d.exists():
+        for f in d.glob("*"):
+            try:
+                f.unlink()
+            except Exception:
+                pass
+
+    svc = RagService(session)
+
+    # Query should return the no-answer response, not raise an exception
+    resp = svc.query(user, "test question")
+    assert resp.answer == RAG_NO_ANSWER
+    assert resp.sources == []
+    assert llm.calls == 0  # No generation should happen with empty retrieval

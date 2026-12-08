@@ -3,6 +3,7 @@ from enum import Enum
 from typing import List, Optional
 
 import sqlalchemy as sa
+from pydantic import EmailStr
 from sqlmodel import Field, Relationship, SQLModel, JSON, Column
 
 
@@ -163,6 +164,11 @@ class ShareLink(SQLModel, table=True):
     created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
+    # ── Email notification fields (Spec 40 Addendum) ────────────
+    email_sent_at: Optional[datetime] = Field(default=None, index=True)
+    email_sent_by: Optional[int] = Field(default=None, foreign_key="users.id")
+    email_recipient_count: int = Field(default=0)
+
     # ── Relationships ─────────────────────────
     directory: "Directory" = Relationship()  # type: ignore[assignment]
     company: "Company" = Relationship()  # type: ignore[assignment]
@@ -170,6 +176,12 @@ class ShareLink(SQLModel, table=True):
         sa_relationship_kwargs={
             "lazy": "selectin",
             "foreign_keys": "[ShareLink.created_by]",
+        }
+    )
+    email_sender: Optional["User"] = Relationship(  # type: ignore[assignment]
+        sa_relationship_kwargs={
+            "lazy": "selectin",
+            "foreign_keys": "[ShareLink.email_sent_by]",
         }
     )
 
@@ -194,10 +206,52 @@ class ShareLinkAccessLog(SQLModel, table=True):
     share_link: "ShareLink" = Relationship()  # type: ignore[assignment]
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Share Link Email Log Model (Spec 40 Addendum)
+# ═══════════════════════════════════════════════════════════════════════
+
+class ShareLinkEmailLog(SQLModel, table=True):
+    """Audit log for share link email delivery attempts."""
+
+    __tablename__ = "share_link_email_log"
+
+    id: int = Field(default=None, primary_key=True)
+    share_link_id: int = Field(
+        sa_column=sa.Column(sa.Integer, sa.ForeignKey("share_links.id", ondelete="CASCADE"), index=True, nullable=False)
+    )
+    sent_by: int = Field(sa_column=sa.Column(sa.Integer, sa.ForeignKey("users.id"), nullable=False, index=True))
+    recipient_email: str = Field(max_length=255, index=True)
+    sent_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    success: bool = Field(default=True, index=True)
+    failure_reason: Optional[str] = Field(default=None, max_length=500)
+    message_subject: str = Field(max_length=255)
+    ip_address: Optional[str] = Field(default=None, max_length=45)
+
+    # ── Relationships ─────────────────────────
+    share_link: "ShareLink" = Relationship()  # type: ignore[assignment]
+    sender: "User" = Relationship()  # type: ignore[assignment]
+
+
+class ShareLinkEmailLogRead(SQLModel):
+    """Response schema for share link email log."""
+
+    id: int
+    share_link_id: int
+    sent_by: int
+    recipient_email: str
+    sent_at: datetime
+    success: bool
+    failure_reason: Optional[str] = None
+    message_subject: str
+    ip_address: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
 # ── Pydantic Schemas for Share Links ──────────
 
 class ShareLinkCreate(SQLModel):
-    """Request body for creating a share link."""
+    """Request body for creating a share link (Spec 40 original + email fields)."""
 
     expires_at: Optional[datetime] = Field(default=None, description="ISO 8601 expiry timestamp (nullable = no expiry)")
     max_downloads: Optional[int] = Field(default=None, ge=1, description="Max downloads allowed (nullable = unlimited)")
@@ -207,6 +261,10 @@ class ShareLinkCreate(SQLModel):
         default=[ShareLinkAction.VIEW, ShareLinkAction.DOWNLOAD, ShareLinkAction.DOWNLOAD_ZIP],
         description="Allowed actions: view, download, download-zip",
     )
+    # Email notification fields (Spec 40 Addendum)
+    recipient_emails: Optional[List[str]] = Field(default=None, description="Email addresses to send the share link to")
+    email_message: Optional[str] = Field(default=None, max_length=1000, description="Personal message to include in the email")
+    send_email: bool = Field(default=False, description="Whether to send email after creating the link")
 
 
 class ShareLinkUpdate(SQLModel):
@@ -236,6 +294,10 @@ class ShareLinkRead(SQLModel):
     allowed_actions: List[ShareLinkAction]
     created_at: datetime
     updated_at: datetime
+    # Email notification fields (Spec 40 Addendum)
+    email_sent_at: Optional[datetime] = None
+    email_sent_by: Optional[int] = None
+    email_recipient_count: int = 0
 
     model_config = {"from_attributes": True}
 

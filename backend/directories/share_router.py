@@ -6,7 +6,6 @@ They validate tokens and provide access to shared directory contents.
 """
 
 from typing import Optional
-from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlmodel import Session, select
@@ -21,14 +20,13 @@ from directories.models import (
 )
 from documents.models import Document, DocumentStatus
 from directories.service import DirectoryService
-from users.models import User
 from audit.models import AuditAction, AuditModule
 from audit.service import AuditService
 
 router = APIRouter()
 
 
-def _log_share_link_access(session: Session, share_link: ShareLink, action: str, success: bool, failure_reason: Optional[str] = None, request: Optional[Request] = None):
+def _log_share_link_access(session: Session, share_link: Optional[ShareLink], action: str, success: bool, failure_reason: Optional[str] = None, request: Optional[Request] = None):
     """Log access to a share link in the access log table."""
     ip_address = None
     user_agent = None
@@ -36,6 +34,10 @@ def _log_share_link_access(session: Session, share_link: ShareLink, action: str,
         ip_address = request.headers.get("x-forwarded-for") or request.headers.get("x-real-ip") or request.client.host if request.client else None
         user_agent = request.headers.get("user-agent")
 
+    # There is no link id to retain for an unknown token; do not create an
+    # invalid foreign-key row just to log an enumeration attempt.
+    if share_link is None:
+        return
     access_log = ShareLinkAccessLog(
         share_link_id=share_link.id,
         ip_address=ip_address,
@@ -68,7 +70,7 @@ def public_access_share_link(
     """
     link = DirectoryService(session).validate_share_link_token(token)
     if not link:
-        _log_share_link_access(session, ShareLink(id=0), "view", False, "Link not found, expired, or inactive", request)
+        _log_share_link_access(session, None, "view", False, "Link not found, expired, or inactive", request)
         raise HTTPException(
             status_code=404,
             detail="Share link not found, expired, or inactive",
@@ -83,14 +85,32 @@ def public_access_share_link(
             detail="Invalid password or password required",
         )
 
-    # Increment download counter if download action is allowed
-    if ShareLinkAction.DOWNLOAD in verified_link.allowed_actions or ShareLinkAction.DOWNLOAD_ZIP in verified_link.allowed_actions:
-        DirectoryService(session).increment_download_counter(verified_link.id)
+    if ShareLinkAction.VIEW not in verified_link.allowed_actions:
+        _log_share_link_access(session, verified_link, "view", False, "Viewing is not allowed", request)
+        raise HTTPException(status_code=403, detail="Viewing is not allowed for this share link")
+
+    # Opening a downloadable link consumes a download slot.  This preserves
+    # the link's maximum-access guarantee even when a recipient only browses
+    # the shared tree instead of requesting its ZIP archive.
+    if (
+        verified_link.max_downloads is not None
+        and (ShareLinkAction.DOWNLOAD in verified_link.allowed_actions
+             or ShareLinkAction.DOWNLOAD_ZIP in verified_link.allowed_actions)
+        and not DirectoryService(session).increment_download_counter(verified_link.id)
+    ):
+        _log_share_link_access(session, verified_link, "view", False, "Download limit reached", request)
+        raise HTTPException(status_code=403, detail="Download limit reached for this share link")
 
     # Log successful access
     _log_share_link_access(session, verified_link, "view", True, request=request)
+    AuditService(session).log_event(
+        action=AuditAction.ACCESS_SHARE_LINK, module=AuditModule.DIRECTORIES,
+        company_id=verified_link.company_id, entity_name="share_link",
+        entity_id=str(verified_link.id), new_value={"directory_id": verified_link.directory_id, "token_preview": verified_link.token[-8:], "action": "view", "download_count": verified_link.download_count},
+        description="Viewed shared directory", is_success=True,
+    )
 
-    # Build the tree with no user restrictions (link already validated permissions at creation)
+    # The service applies the creator's current directory and user-level scope.
     tree, total_docs, total_size = DirectoryService(session)._build_share_link_tree(verified_link, current_user=None)
 
     return {
@@ -146,7 +166,7 @@ def public_download_share_zip(
 
     link = DirectoryService(session).validate_share_link_token(token)
     if not link:
-        _log_share_link_access(session, ShareLink(id=0), "download-zip", False, "Link not found, expired, or inactive", request)
+        _log_share_link_access(session, None, "download-zip", False, "Link not found, expired, or inactive", request)
         raise HTTPException(
             status_code=404,
             detail="Share link not found, expired, or inactive",
@@ -160,6 +180,10 @@ def public_download_share_zip(
             status_code=403,
             detail="Invalid password or password required",
         )
+
+    if ShareLinkAction.DOWNLOAD_ZIP not in verified_link.allowed_actions:
+        _log_share_link_access(session, verified_link, "download-zip", False, "ZIP downloading is not allowed", request)
+        raise HTTPException(status_code=403, detail="ZIP downloading is not allowed for this share link")
 
     # Check download limit
     if verified_link.max_downloads is not None and verified_link.download_count >= verified_link.max_downloads:
@@ -175,8 +199,7 @@ def public_download_share_zip(
         _log_share_link_access(session, verified_link, "download-zip", False, "Directory not found", request)
         raise HTTPException(status_code=404, detail="Directory not found")
 
-    # Build the tree and get all documents
-    tree, total_docs, total_size = DirectoryService(session)._build_share_link_tree(verified_link, current_user=None)
+    service = DirectoryService(session)
 
     # Create ZIP in memory
     buffer = io.BytesIO()
@@ -202,13 +225,8 @@ def public_download_share_zip(
             subtree_ids.append(child_id)
             stack.append(child_id)
 
-    # Get all accessible documents in subtree
-    all_docs = session.exec(
-        select(Document)
-        .join(Directory, Document.directory_id == Directory.id)
-        .where(Directory.id.in_(subtree_ids))
-        .where(Document.status.in_([DocumentStatus.ACTIVE, DocumentStatus.ARCHIVED]))
-    ).all()
+    # Always use the creator-scoped document set, never merely the subtree.
+    all_docs = service.share_link_documents(verified_link)
 
     # Build directory path mapping
     dir_id_to_obj = {d.id: d for d in all_dirs}
@@ -244,8 +262,10 @@ def public_download_share_zip(
 
     buffer.seek(0)
 
-    # Increment download counter
-    DirectoryService(session).increment_download_counter(verified_link.id)
+    # Reserve a download atomically immediately before returning the stream.
+    if not service.increment_download_counter(verified_link.id):
+        _log_share_link_access(session, verified_link, "download-zip", False, "Download limit reached", request)
+        raise HTTPException(status_code=403, detail="Download limit reached for this share link")
 
     # Log successful access
     _log_share_link_access(session, verified_link, "download-zip", True, request=request)
@@ -257,7 +277,7 @@ def public_download_share_zip(
         company_id=verified_link.company_id,
         entity_name="share_link",
         entity_id=str(verified_link.id),
-        new_value={"file_count": file_count, "total_bytes": total_bytes, "action": "download-zip"},
+        new_value={"directory_id": verified_link.directory_id, "token_preview": verified_link.token[-8:], "file_count": file_count, "total_bytes": total_bytes, "action": "download-zip", "download_count": verified_link.download_count},
         description=f"Downloaded shared directory as ZIP via link {verified_link.token[-8:]}",
         is_success=True,
     )

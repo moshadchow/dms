@@ -1,8 +1,8 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import secrets
 from typing import List, Optional, Tuple
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from sqlmodel import Session, select
 
 from core.access import (
@@ -27,6 +27,7 @@ from directories.models import (
     ShareLinkRead,
     ShareLinkTreeNode,
     ShareLinkDocumentRef,
+    ShareLinkEmailLog,
 )
 from documents.models import Document, DocumentStatus, DocumentUserLevelLink
 from users.models import User, RoleName
@@ -639,8 +640,9 @@ class DirectoryService:
                 detail="Super Admin cannot create share links",
             )
 
-        # Verify directory access - user must have CREATE permission on the directory
-        directory = ensure_directory_read_access(self.session, current_user, directory_id)
+        # Creation is a content operation; navigation-only ancestor access is
+        # intentionally insufficient.
+        directory = ensure_directory_access(self.session, current_user, directory_id)
 
         # Hash password if provided
         password_hash = None
@@ -776,10 +778,6 @@ class DirectoryService:
         if link.expires_at and link.expires_at < datetime.utcnow():
             return None
 
-        # Check download limit
-        if link.max_downloads is not None and link.download_count >= link.max_downloads:
-            return None
-
         # Verify password if link has one
         if link.password_hash and password:
             import bcrypt
@@ -807,16 +805,20 @@ class DirectoryService:
         Requires UPDATE permission on the directory.
         """
 
-        # Get the share link
-        link = self.get_share_link(share_link_id, current_user)
+        if any(r.name == RoleName.SUPERADMIN for r in current_user.roles):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Super Admin cannot modify share links")
+
+        # Managers may extend an expired link, so do not apply public token
+        # validation here.
+        link = self.session.get(ShareLink, share_link_id)
         if not link:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Share link not found or expired",
+                detail="Share link not found",
             )
 
-        # Verify directory access - user must have UPDATE permission on the directory
-        directory = ensure_directory_read_access(self.session, current_user, link.directory_id)
+        # Updating a link requires direct access, never navigation-only access.
+        directory = ensure_directory_access(self.session, current_user, link.directory_id)
 
         # Update fields
         if expires_at is not None:
@@ -885,16 +887,18 @@ class DirectoryService:
         Requires DELETE permission on the directory.
         Setting is_active=false immediately invalidates the link.
         """
-        # Get the share link
-        link = self.get_share_link(share_link_id, current_user)
+        if any(r.name == RoleName.SUPERADMIN for r in current_user.roles):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Super Admin cannot revoke share links")
+
+        link = self.session.get(ShareLink, share_link_id)
         if not link:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Share link not found or expired",
+                detail="Share link not found",
             )
 
-        # Verify directory access - user must have DELETE permission on the directory
-        directory = ensure_directory_read_access(self.session, current_user, link.directory_id)
+        # Revocation is a content operation and requires direct access.
+        directory = ensure_directory_access(self.session, current_user, link.directory_id)
 
         # Set to inactive instead of deleting (soft revocation)
         link.is_active = False
@@ -940,13 +944,62 @@ class DirectoryService:
 
         return link
 
-    def increment_download_counter(self, share_link_id: int) -> None:
-        """Increment the download_count atomically for a share link."""
+    def increment_download_counter(self, share_link_id: int) -> bool:
+        """Reserve one download slot, returning False when the limit is reached."""
         link = self.session.get(ShareLink, share_link_id)
-        if link:
-            link.download_count += 1
-            self.session.add(link)
-            self.session.commit()
+        if not link or not link.is_active or (
+            link.max_downloads is not None and link.download_count >= link.max_downloads
+        ):
+            return False
+        link.download_count += 1
+        self.session.add(link)
+        self.session.commit()
+        return True
+
+    def share_link_documents(self, share_link: ShareLink) -> List[Document]:
+        """Return only documents that were visible to the link creator.
+
+        A public URL must never widen the creator's category, directory, or
+        user-level visibility.  This is evaluated from the creator's current
+        grants so revoking a grant also revokes the shared content.
+        """
+        directory = self.session.get(Directory, share_link.directory_id)
+        creator = self.session.get(User, share_link.created_by)
+        if not directory or not creator:
+            return []
+
+        all_dirs = self.session.exec(
+            select(Directory).where(Directory.category_id == directory.category_id)
+        ).all()
+        children_of: dict[int | None, list[int]] = {}
+        for item in all_dirs:
+            children_of.setdefault(item.parent_id, []).append(item.id)
+        subtree_ids = {directory.id}
+        stack = [directory.id]
+        while stack:
+            node_id = stack.pop()
+            for child_id in children_of.get(node_id, []):
+                if child_id not in subtree_ids:
+                    subtree_ids.add(child_id)
+                    stack.append(child_id)
+
+        if not creator.is_admin():
+            subtree_ids &= get_effective_directory_ids(self.session, creator, directory.category_id)
+        if not subtree_ids:
+            return []
+
+        query = select(Document).where(
+            Document.directory_id.in_(subtree_ids),
+            Document.status.in_([DocumentStatus.ACTIVE, DocumentStatus.ARCHIVED]),
+        )
+        if not creator.is_admin():
+            visible_document_ids = self.session.exec(
+                select(DocumentUserLevelLink.document_id).where(
+                    DocumentUserLevelLink.user_level_id == creator.user_level_id
+                )
+            ).all()
+            query = query.where(Document.id.in_(visible_document_ids))
+        return list(self.session.exec(query).all())
 
     def _build_share_link_tree(
         self,
@@ -962,32 +1015,10 @@ class DirectoryService:
         from directories.models import Directory
         from documents.models import Document, DocumentStatus
 
-        directory = share_link.directory
-
-        # Get all documents in the directory tree (ACTIVE + ARCHIVED per link's scope)
-        # Admin users have access to all directories in their company
-        if current_user and current_user.is_admin():
-            # For admin users, get all documents in the category
-            all_docs = self.session.exec(
-                select(Document)
-                .join(Directory, Document.directory_id == Directory.id)
-                .where(Directory.category_id == directory.category_id)
-                .where(Document.status.in_([DocumentStatus.ACTIVE, DocumentStatus.ARCHIVED]))
-            ).all()
-        else:
-            # For regular users, respect user level and directory grants
-            from core.access import get_effective_directory_ids
-
-            effective_dir_ids = get_effective_directory_ids(
-                self.session, current_user, directory.category_id
-            ) if current_user else set()
-
-            all_docs = self.session.exec(
-                select(Document)
-                .join(Directory, Document.directory_id == Directory.id)
-                .where(Directory.id.in_(effective_dir_ids))
-                .where(Document.status.in_([DocumentStatus.ACTIVE, DocumentStatus.ARCHIVED]))
-            ).all()
+        directory = self.session.get(Directory, share_link.directory_id)
+        if not directory:
+            return [], 0, 0
+        all_docs = self.share_link_documents(share_link)
 
         # Build tree structure
         # Get all directories in the category
@@ -1056,28 +1087,232 @@ class DirectoryService:
         if tree_root is None:
             return [], 0, 0
 
-        # Collect all descendant directories and their documents
-        all_tree_nodes = [tree_root]
-        stack = [directory.id]
-        while stack:
-            curr = stack.pop()
-            for child_id in children_of.get(curr, []):
-                child_node = build_tree_node(child_id)
-                if child_node is not None:
-                    all_tree_nodes.append(child_node)
-                    stack.append(child_id)
+        return [tree_root], len(all_docs), sum(doc.file_size for doc in all_docs)
 
-        # Calculate totals
-        total_docs = sum(
-            len(node.documents) for node in all_tree_nodes if node.documents
-        )
-        total_size = sum(
-            doc.file_size
-            for node in all_tree_nodes
-            for doc in node.documents
+    # ═══════════════════════════════════════════════════════════════════════
+    # Share Link Email Methods (Spec 40 Addendum)
+    # ═══════════════════════════════════════════════════════════════════════
+
+    def send_share_link_email(
+        self,
+        share_link_id: int,
+        current_user: User,
+        recipient_emails: List[str],
+        email_message: Optional[str] = None,
+        request: Optional[Request] = None,
+    ) -> Tuple[bool, int, Optional[str]]:
+        """
+        Send a share link by email to recipients.
+
+        Returns (success, sent_count, error_message).
+        Email delivery failures are logged but do NOT invalidate the share link.
+        """
+        from datetime import datetime
+
+        from fastapi import Request
+        from pydantic import EmailStr, ValidationError
+        from notifications.templates import build_share_link_email
+        from notifications.service import EmailService
+
+        if any(r.name == RoleName.SUPERADMIN for r in current_user.roles):
+            raise HTTPException(
+                status_code=403,
+                detail="Super Admin cannot send share link emails"
+            )
+
+        # Get the share link
+        share_link = self.session.get(ShareLink, share_link_id)
+        if not share_link or not share_link.is_active:
+            raise HTTPException(status_code=404, detail="Share link not found or inactive")
+
+        # Verify directory access
+        directory = self.session.get(Directory, share_link.directory_id)
+        if not directory:
+            raise HTTPException(status_code=404, detail="Share link directory not found")
+
+        # Need CREATE permission on directory
+        from core.access import ensure_directory_access
+        try:
+            ensure_directory_access(self.session, current_user, share_link.directory_id)
+        except HTTPException:
+            raise HTTPException(
+                status_code=403,
+                detail="Permission denied: CREATE permission required to email this share link"
+            )
+
+        # Validate emails with Pydantic
+        from pydantic import TypeAdapter
+
+        email_adapter = TypeAdapter(EmailStr)
+        for email in recipient_emails:
+            try:
+                email_adapter.validate_python(email)
+            except ValidationError as e:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid email address: {email}",
+                )
+
+        # Rate limiting: 20 emails per hour per user
+        from datetime import timedelta
+        one_hour_ago = datetime.utcnow() - timedelta(hours=1)
+        recent_emails = self.session.exec(
+            select(ShareLinkEmailLog)
+            .where(
+                ShareLinkEmailLog.sent_by == current_user.id,
+                ShareLinkEmailLog.sent_at > one_hour_ago,
+                ShareLinkEmailLog.success == True
+            )
+        ).all()
+
+        if len(recent_emails) >= 20:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded: maximum 20 emails per hour. Please try again later."
+            )
+
+        # Get company name safely - fetch from database if not loaded
+        from company_profile.models import Company
+        from core.config import settings
+        company_name = settings.APP_NAME
+        if current_user.company_id:
+            company_obj = self.session.get(Company, current_user.company_id)
+            if company_obj:
+                company_name = company_obj.short_name
+
+        # Build share URL
+        share_url = f"{settings.FRONTEND_URL}/share/{share_link.token}"
+
+        # Build email content
+        subject, html_body, text_body = build_share_link_email(
+            directory_name=directory.name,
+            share_url=share_url,
+            sender_name=current_user.full_name,
+            sender_company=company_name,
+            expires_at=share_link.expires_at,
+            max_downloads=share_link.max_downloads,
+            is_password_protected=bool(share_link.password_hash),
+            email_message=email_message,
         )
 
-        return all_tree_nodes, total_docs, total_size
+        # Send emails
+        email_service = EmailService(self.session)
+        sent_count = 0
+        error_messages = []
+
+        for recipient_email in recipient_emails:
+            success = email_service._send_smtp(
+                to_email=recipient_email,
+                subject=subject,
+                html_body=html_body,
+                text_body=text_body,
+            )
+
+            # Log the delivery attempt
+            email_log = ShareLinkEmailLog(
+                share_link_id=share_link_id,
+                sent_by=current_user.id,
+                recipient_email=recipient_email,
+                sent_at=datetime.utcnow(),
+                success=success,
+                message_subject=subject,
+                ip_address=request.headers.get("x-forwarded-for") or request.client.host if request and request.client else None,
+            )
+            self.session.add(email_log)
+
+            if success:
+                sent_count += 1
+            else:
+                error_messages.append(f"Failed to deliver to {recipient_email}")
+
+        # Update share link email tracking
+        share_link.email_recipient_count = sent_count
+        if sent_count > 0:
+            share_link.email_sent_at = datetime.utcnow()
+            share_link.email_sent_by = current_user.id
+
+        self.session.commit()
+
+        # Log audit events
+        AuditService(self.session).log_event(
+            action=AuditAction.EMAIL_SENT,
+            module=AuditModule.DIRECTORIES,
+            company_id=current_user.company_id,
+            entity_name="share_link_email",
+            entity_id=str(share_link.id),
+            user=current_user,
+            description=f"Sent share link email to {sent_count} recipient(s) for link {share_link.token[-8:]}",
+            is_success=(sent_count == len(recipient_emails)),
+        )
+
+        # If some deliveries failed, log that
+        if sent_count < len(recipient_emails):
+            AuditService(self.session).log_event(
+                action=AuditAction.EMAIL_FAILED,
+                module=AuditModule.DIRECTORIES,
+                company_id=current_user.company_id,
+                entity_name="share_link_email",
+                entity_id=str(share_link.id),
+                user=current_user,
+                description=f"Partial delivery failure: {'; '.join(error_messages)}. Link still valid.",
+                is_success=False,
+                failure_reason="; ".join(error_messages),
+            )
+
+        return sent_count > 0, sent_count, "; ".join(error_messages) if error_messages else None
+
+    def create_share_link_with_email(
+        self,
+        directory_id: int,
+        current_user: User,
+        expires_at: Optional[datetime] = None,
+        max_downloads: Optional[int] = None,
+        password: Optional[str] = None,
+        label: Optional[str] = None,
+        allowed_actions: Optional[List[ShareLinkAction]] = None,
+        recipient_emails: Optional[List[str]] = None,
+        email_message: Optional[str] = None,
+        send_email: bool = False,
+    ) -> Tuple["ShareLinkReadWithToken", bool, int, Optional[str]]:
+        """
+        Create a share link, optionally sending email immediately.
+
+        Returns (share_link, email_sent, email_sent_count, email_error).
+        """
+        # Create the share link first
+        from directories.models import ShareLinkReadWithToken
+
+        result = self.create_share_link(
+            directory_id=directory_id,
+            current_user=current_user,
+            expires_at=expires_at,
+            max_downloads=max_downloads,
+            password=password,
+            label=label,
+            allowed_actions=allowed_actions,
+        )
+
+        # Send email if requested
+        if send_email and recipient_emails:
+            from fastapi import Request
+
+            # Create a mock request object for the sender IP
+            class MockRequest:
+                client = None
+                headers = {}
+
+            request = MockRequest()
+
+            success, sent_count, error = self.send_share_link_email(
+                share_link_id=result.id,
+                current_user=current_user,
+                recipient_emails=recipient_emails,
+                email_message=email_message,
+                request=request,
+            )
+            return result, success, sent_count, error
+
+        return result, False, 0, None
 
     # ──────────────────────────────────────────
     # Helpers

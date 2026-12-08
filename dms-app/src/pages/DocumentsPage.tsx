@@ -10,6 +10,7 @@ import { useCategoryAccess } from '@/hooks/useCategoryAccess'
 import { useDirectoryStore } from '@/store/directoryStore'
 import { usePermissions } from '@/hooks/usePermissions'
 import DirectoryTree from '@/components/directories/DirectoryTree'
+import ShareLinkManager from '@/components/directories/ShareLinkManager'
 import DocumentCard from '@/components/documents/DocumentCard'
 import DocumentViewer from '@/components/documents/DocumentViewer'
 import UploadModal from '@/components/documents/UploadModal'
@@ -79,6 +80,7 @@ export default function DocumentsPage() {
   const [viewingDoc, setViewingDoc]   = useState<Document | null>(null)
   const [editingDoc, setEditingDoc]   = useState<Document | null>(null)
   const [uploadOpen, setUploadOpen]   = useState(false)
+  const [shareLinksOpen, setShareLinksOpen] = useState(false)
 
   // Resolve category/directory from URL
   useEffect(() => {
@@ -397,6 +399,7 @@ export default function DocumentsPage() {
                     {docData ? docData.total + ' file' + (docData.total !== 1 ? 's' : '') : '...'}
                   </p>
                 </div>
+                <div style={{ display: 'flex', gap: '8px' }}>
                 {canCreate && !navOnly && (
                   <button
                     className="btn btn-primary"
@@ -406,6 +409,8 @@ export default function DocumentsPage() {
                     Upload
                   </button>
                 )}
+                {canCreate && !navOnly && <button className="btn btn-secondary" onClick={() => setShareLinksOpen(true)}>Share links</button>}
+                </div>
                 {!navOnly && resolvedDirId && (
                   <button
                     className="btn btn-secondary"
@@ -873,6 +878,7 @@ export default function DocumentsPage() {
         onClose={() => setEditingDoc(null)}
         onSuccess={loadDocuments}
       />
+      {shareLinksOpen && resolvedDirId && <ShareLinkManager directoryId={resolvedDirId} onClose={() => setShareLinksOpen(false)} />}
     </>
   )
 }

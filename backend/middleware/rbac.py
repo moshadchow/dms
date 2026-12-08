@@ -88,6 +88,7 @@ ROUTE_PERMISSION_MAP: dict[tuple[str, str], PermissionAction] = {
     ("GET",    "/api/v1/share-links/{token}/download-zip"):         PermissionAction.VIEW,
     ("PATCH",  "/api/v1/directories/{directory_id}/share-links/{link_id}"):  PermissionAction.UPDATE,
     ("DELETE", "/api/v1/directories/{directory_id}/share-links/{link_id}"):  PermissionAction.DELETE,
+    ("POST",   "/api/v1/directories/{directory_id}/share-links/{link_id}/send-email"): PermissionAction.CREATE,
     # ── Database backups (spec 36) ────────────
     # Deployment-scoped (no company_id), so every route is SuperAdmin-only
     # at the endpoint — this map is only the coarse pre-filter, and ADMIN

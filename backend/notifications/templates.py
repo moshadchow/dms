@@ -713,3 +713,117 @@ View Correspondence: {view_url}
     subject = f"[DMS] Correspondence Forwarded: {reference_number}"
 
     return subject, html, text
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Share Link Email Notifications (Spec 40 Addendum)
+# ═══════════════════════════════════════════════════════════════════════
+
+def build_share_link_email(
+    directory_name: str,
+    share_url: str,
+    sender_name: str,
+    sender_company: str,
+    expires_at: Optional[datetime] = None,
+    max_downloads: Optional[int] = None,
+    is_password_protected: bool = False,
+    email_message: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Build email content for share link notification.
+
+    Subject: Shared directory: {directory_name}
+    Body: Includes sender info, directory name, share URL, expiry, download limit,
+          password-required notice (if applicable), personal message, security notice.
+
+    NEVER includes:
+    - Share-link password
+    - Full token in audit records
+    - Internal storage paths
+    - Internal user identifiers
+    """
+
+    # Build expiry section
+    expiry_section = ""
+    if expires_at:
+        expiry_section = f"""
+        <tr>
+            <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; font-weight: 600; color: #334155; width: 180px;">Expires At:</td>
+            <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; color: #1e293b;">{_format_datetime(expires_at)}</td>
+        </tr>"""
+
+    # Build download limit section
+    download_section = ""
+    if max_downloads is not None:
+        download_section = f"""
+        <tr>
+            <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; font-weight: 600; color: #334155; width: 180px;">Download Limit:</td>
+            <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; color: #1e293b;">{max_downloads} downloads</td>
+        </tr>"""
+
+    # Build password-required section
+    password_section = ""
+    if is_password_protected:
+        password_section = """
+        <tr>
+            <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; font-weight: 600; color: #334155; width: 180px;">Password:</td>
+            <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; color: #1e293b; background-color: #fef3c7; border-radius: 4px; padding: 8px; font-weight: 600;">Password Required</td>
+        </tr>"""
+
+    # Build personal message section
+    message_section = ""
+    if email_message:
+        message_section = f"""
+        <tr>
+            <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; font-weight: 600; color: #334155; width: 180px; vertical-align: top;">Personal Message:</td>
+            <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; color: #1e293b; background-color: #f8fafc; border-radius: 4px; padding: 12px;">{email_message}</td>
+        </tr>"""
+
+    html_content = f"""
+        <h2 style="margin: 0 0 16px; font-size: 20px; color: #1e293b;">You've Received a Shared Directory</h2>
+        <p style="margin: 0 0 24px; color: #475569;">{sender_name} from {sender_company} has shared a directory with you.</p>
+
+        <table style="width: 100%; border-collapse: collapse; margin-bottom: 24px;">
+            <tr>
+                <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; font-weight: 600; color: #334155; width: 180px;">Directory Name:</td>
+                <td style="padding: 12px 0; border-bottom: 1px solid #e2e8f0; color: #1e293b; font-weight: 600;">{directory_name}</td>
+            </tr>
+            {expiry_section}
+            {download_section}
+            {password_section}
+            {message_section}
+        </table>
+
+        <div style="text-align: center; margin: 24px 0;">
+            <a href="{share_url}" style="display: inline-block; background-color: #2563eb; color: white; padding: 14px 28px; border-radius: 6px; text-decoration: none; font-weight: 600; font-size: 16px;">Access Shared Directory</a>
+        </div>
+
+        <p style="margin: 0; font-size: 14px; color: #64748b;">If the button above doesn't work, copy and paste this link into your browser:<br><span style="word-break: break-all;">{share_url}</span></p>
+
+        <div style="background-color: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin-top: 24px;">
+            <p style="margin: 0; font-weight: 600; color: #334155;">Security Notice</p>
+            <p style="margin: 8px 0 0; color: #475569;">Please do not forward this share link to others. The link provides access to sensitive documents.</p>
+        </div>
+    """
+
+    text_content = f"""
+You've Received a Shared Directory
+
+{sender_name} from {sender_company} has shared a directory with you.
+
+Directory Name: {directory_name}
+{f"Expires At: {_format_datetime(expires_at)}" if expires_at else ""}
+{f"Download Limit: {max_downloads} downloads" if max_downloads else ""}
+{f"Password: Password Required" if is_password_protected else ""}
+{f"Personal Message: {email_message}" if email_message else ""}
+Share URL: {share_url}
+
+Security Notice:
+Please do not forward this share link to others. The link provides access to sensitive documents.
+"""
+
+    html = _build_html_template(f"Shared directory: {directory_name}", html_content)
+    text = _build_text_template(f"Shared directory: {directory_name}", text_content)
+
+    subject = f"Shared directory: {directory_name}"
+
+    return subject, html, text

@@ -24,6 +24,7 @@ const CorrespondenceCreatePage = lazy(() => import('@/pages/CorrespondenceCreate
 const CorrespondenceDetailPage = lazy(() => import('@/pages/CorrespondenceDetailPage'))
 const CorrespondenceEditPage = lazy(() => import('@/pages/CorrespondenceEditPage'))
 const RagChatPage = lazy(() => import('@/pages/RagChatPage'))
+const ShareLinkAccessPage = lazy(() => import('@/pages/ShareLinkAccessPage'))
 const NotFoundPage  = lazy(() => import('@/pages/NotFoundPage'))
 const ForbiddenPage = lazy(() => import('@/pages/ForbiddenPage'))
 
@@ -85,6 +86,7 @@ export default function App() {
           <Route path="/login"           element={<LoginPage />} />
           <Route path="/auth/callback"   element={<AzureCallbackPage />} />
           <Route path="/forbidden"       element={<ForbiddenPage />} />
+          <Route path="/share/:token"    element={<ShareLinkAccessPage />} />
 
           {/* Authenticated */}
           <Route element={<ProtectedRoute />}>

@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from sqlmodel import SQLModel
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlmodel import Session, select
 
@@ -19,10 +21,11 @@ from directories.models import (
     ShareLinkReadWithToken,
     ShareLinkUpdate,
     ShareLinkAction,
+    ShareLinkEmailLog,
 )
-from directories.schemas import DirectoryMoveRequest
+from directories.schemas import DirectoryMoveRequest, ShareLinkEmailRequest
 from directories.service import DirectoryService
-from users.models import PermissionAction
+from users.models import PermissionAction, User
 from audit.models import AuditAction, AuditModule
 from audit.service import AuditService
 
@@ -239,6 +242,9 @@ def update_share_link(
 
     Requires UPDATE permission on the directory.
     """
+    link = session.get(ShareLink, link_id)
+    if not link or link.directory_id != directory_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Share link not found")
     result = DirectoryService(session).update_share_link(
         share_link_id=link_id,
         current_user=current_user,
@@ -270,6 +276,9 @@ def revoke_share_link(
     Requires DELETE permission on the directory.
     Setting is_active=false immediately invalidates the link.
     """
+    link = session.get(ShareLink, link_id)
+    if not link or link.directory_id != directory_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Share link not found")
     DirectoryService(session).revoke_share_link(share_link_id=link_id, current_user=current_user)
 
 
@@ -312,4 +321,64 @@ def download_directory_zip(
             "X-File-Count": str(file_count),
             "X-Total-Bytes": str(total_bytes),
         },
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Share Link Email Endpoints (Spec 40 Addendum)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class ShareLinkEmailResponse(SQLModel):
+    """Response for share link email sending."""
+    success: bool
+    sent_count: int
+    total_recipients: int
+    failure_reason: Optional[str] = None
+    message: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
+@router.post(
+    "/{directory_id}/share-links/{link_id}/send-email",
+    response_model=ShareLinkEmailResponse,
+    summary="Send a share link by email",
+    dependencies=[Depends(require_permission(PermissionAction.CREATE))],
+)
+def send_share_link_email_endpoint(
+    directory_id: int,
+    link_id: int,
+    payload: ShareLinkEmailRequest,
+    current_user: CurrentUser,
+    session: Session = Depends(get_session),
+    request: Request = None,
+):
+    """
+    Send a share link by email to recipients.
+
+    Requires CREATE permission on the directory.
+    Returns delivery status for each recipient.
+
+    Email delivery failures do NOT invalidate the share link.
+    """
+    # Verify the link belongs to this directory
+    link = session.get(ShareLink, link_id)
+    if not link or link.directory_id != directory_id:
+        raise HTTPException(status_code=404, detail="Share link not found")
+
+    success, sent_count, error = DirectoryService(session).send_share_link_email(
+        share_link_id=link_id,
+        current_user=current_user,
+        recipient_emails=payload.recipient_emails,
+        email_message=payload.message,
+        request=request,
+    )
+
+    return ShareLinkEmailResponse(
+        success=success,
+        sent_count=sent_count,
+        total_recipients=len(payload.recipient_emails),
+        failure_reason=error,
+        message=f"Successfully sent to {sent_count} of {len(payload.recipient_emails)} recipients" if sent_count > 0 else error,
     )

@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 
 from langchain_community.vectorstores import FAISS
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_google_genai._common import GoogleGenerativeAIError
 from sqlalchemy import func
 from sqlmodel import Session, select
 
@@ -154,7 +155,39 @@ class RagIndexService:
                     except Exception:
                         pass
                 return
-            vs = FAISS.from_texts(texts, self._embeddings(), metadatas=metadatas)
+            try:
+                vs = FAISS.from_texts(texts, self._embeddings(), metadatas=metadatas)
+            except GoogleGenerativeAIError as e:
+                # API quota exhausted, authentication failure, or other provider error.
+                # Log safely without exposing PII, clean up any partial state.
+                logger.warning(
+                    "RAG embedding failed company_id=%s error=%s",
+                    company_id,
+                    type(e).__name__,
+                )
+                # Clean up partial/corrupt index files if any exist
+                for f in d.glob("*"):
+                    try:
+                        f.unlink()
+                    except Exception:
+                        pass
+                _cache_invalidate(company_id)
+                return
+            except Exception as e:
+                # Catch-all for any other unexpected errors during embedding.
+                # Prevents crashes from network issues, rate limiting, etc.
+                logger.warning(
+                    "RAG rebuild unexpected error company_id=%s error=%s",
+                    company_id,
+                    type(e).__name__,
+                )
+                for f in d.glob("*"):
+                    try:
+                        f.unlink()
+                    except Exception:
+                        pass
+                _cache_invalidate(company_id)
+                return
             vector_count = len(vs.index_to_docstore_id)
             if vector_count != len(chunks):
                 # Never persist a partial index: a mismatch means the provider
@@ -234,6 +267,23 @@ class RagIndexService:
                 # None so callers treat it as empty retrieval instead of trying
                 # to load a non-existent index.faiss (which raises).
                 return None
-            vs = FAISS.load_local(str(d), self._embeddings(), allow_dangerous_deserialization=True)
-            _cache_put(company_id, fingerprint, vs)
-            return vs
+            try:
+                vs = FAISS.load_local(str(d), self._embeddings(), allow_dangerous_deserialization=True)
+                _cache_put(company_id, fingerprint, vs)
+                return vs
+            except (GoogleGenerativeAIError, Exception) as e:
+                # API errors may occur during embeddings initialization in load_local.
+                # Clean up and return None to trigger no-answer fallback.
+                logger.warning(
+                    "RAG load_index failed company_id=%s error=%s",
+                    company_id,
+                    type(e).__name__,
+                )
+                # Clean up corrupt index files
+                for f in d.glob("*"):
+                    try:
+                        f.unlink()
+                    except Exception:
+                        pass
+                _cache_invalidate(company_id)
+                return None

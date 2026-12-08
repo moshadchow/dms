@@ -196,6 +196,29 @@ class DirectoryListResponse(BaseModel):
 
 
 # ══════════════════════════════════════════════
+# Share Link Schemas (Spec 40 Addendum)
+# ══════════════════════════════════════════════
+
+from pydantic import EmailStr
+
+
+class ShareLinkEmailRequest(BaseModel):
+    """Request body for sending a share link by email."""
+
+    recipient_emails: List[EmailStr] = Field(
+        ...,
+        min_length=1,
+        description="Email addresses to send the share link to (at least one required)",
+        examples=[["partner@example.com", "client@example.com"]],
+    )
+    message: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Personal message to include in the email (optional)",
+    )
+
+
+# ══════════════════════════════════════════════
 # Tree
 # ══════════════════════════════════════════════
 
