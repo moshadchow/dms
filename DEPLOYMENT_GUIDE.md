@@ -17,6 +17,8 @@ The workflow is at `.github/workflows/deploy.yml`. Key features:
 
 The following secrets must be configured in the GitHub repository settings:
 
+### Deployment Secrets (for SSH deployment)
+
 | Secret | Description | Example |
 |--------|-------------|---------|
 | `DEPLOY_HOST` | AlmaLinux production server hostname or IP | `dms.xpertfintech.com` |
@@ -25,6 +27,28 @@ The following secrets must be configured in the GitHub repository settings:
 | `DEPLOY_SSH_PORT` | SSH port (default 22) | `22` |
 
 **Important**: The `DEPLOY_SSH_KEY` must be the private key corresponding to the public key deployed on the AlmaLinux server. Never commit this key to the repository.
+
+### Docker Registry Secrets (for Docker Hub authentication)
+
+| Secret | Description | Example |
+|--------|-------------|---------|
+| `DOCKER_USERNAME` | Docker Hub or container registry username | `yourusername` |
+| `DOCKER_PASSWORD` | Docker Hub or container registry password or access token | `ghp_xxx` |
+
+### Application Secrets (for Docker Swarm deployment)
+
+| Secret | Description | Example |
+|--------|-------------|---------|
+| `DATABASE_URL` | PostgreSQL connection URL | `postgresql+psycopg2://dmsuser:password@db:5432/dmsdb` |
+| `JWT_SECRET_KEY` | JWT secret key for token signing | A cryptographically secure random string |
+| `JWT_ALGORITHM` | JWT signing algorithm | `HS256` |
+| `POSTGRES_USER` | PostgreSQL superuser for initial setup | `postgres` |
+| `POSTGRES_PASSWORD` | PostgreSQL superuser password | `secure_password` |
+| `POSTGRES_DB` | Default database name | `postgres` |
+| `SMTP_PASSWORD` | SMTP server password for email | `email_password` |
+| `GUNICORN_WORKERS` | Number of Gunicorn worker processes | `4` |
+
+**Important**: The application secrets are used to create Docker secrets on the server. Ensure all secrets are properly configured before deployment.
 
 ## 3. Required AlmaLinux Server-Side Preparation
 
@@ -188,8 +212,25 @@ WantedBy=multi-user.target
 ### 4.1 Configure Repository Secrets
 
 1. Navigate to GitHub Repository → Settings → Secrets and variables → Actions
-2. Add all four required secrets: `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_SSH_PORT`
-3. For `DEPLOY_SSH_KEY`, paste the entire private key (PEM format, including `-----BEGIN OPENSSH KEY-----` and `-----END OPENSSH KEY-----`)
+
+2. **Add Deployment Secrets** (required for all deployments):
+   - `DEPLOY_HOST` - AlmaLinux production server hostname or IP
+   - `DEPLOY_USER` - SSH deployment user account
+   - `DEPLOY_SSH_KEY` - Private SSH key (PEM format, including `-----BEGIN OPENSSH KEY-----` and `-----END OPENSSH KEY-----`)
+   - `DEPLOY_SSH_PORT` - SSH port (default: `22`)
+
+3. **Add Docker Registry Secrets** (for Docker-based deployment):
+   - `DOCKER_USERNAME` - Docker Hub or container registry username
+   - `DOCKER_PASSWORD` - Docker Hub or container registry password or access token
+
+4. **Add Application Secrets** (for Docker Swarm deployment):
+   - `DATABASE_URL` - PostgreSQL connection URL (e.g., `postgresql+psycopg2://dmsuser:password@db:5432/dmsdb`)
+   - `JWT_SECRET_KEY` - JWT secret key for token signing
+   - `POSTGRES_USER` - PostgreSQL superuser for initial setup
+   - `POSTGRES_PASSWORD` - PostgreSQL superuser password
+   - `POSTGRES_DB` - Default database name
+   - `SMTP_PASSWORD` - SMTP server password for email
+   - `GUNICORN_WORKERS` - Number of Gunicorn worker processes (e.g., `4`)
 
 ### 4.2 Push to Main Branch
 
@@ -362,14 +403,19 @@ curl http://127.0.0.1:8000/health
 - [x] Production `.env` never overwritten during deployment
 - [x] `storage/uploads/` directory preserved (no destructive operations)
 - [x] Alembic migrations applied safely (`alembic upgrade head`)
+- [x] Docker secrets are created idempotently (won't fail if already exists)
+- [x] Docker login with `docker/login-action@v3`
+- [x] Docker Buildx for multi-platform builds
+- [x] Docker image pushed to registry with proper tagging
+- [x] `compose.prod.swarm.yml` updated with image tag before deployment
 - [x] Gunicorn restarted (with UvicornWorker for ASGI support)
 - [x] Backend health endpoint verified (`/health`)
-- [x] Nginx status verified
-- [x] Application accessible through nginx/TLS
+- [x] Docker stack deployed with proper service verification
 - [x] Clear success/failure messages in workflow logs
 - [x] Sensitive information not exposed in logs
-- [x] Explicit pinned action versions (`actions/checkout@v4`, `actions/setup-python@v5`, `actions/setup-node@v4`, `webfactory/ssh-agent@v0.10.0`)
+- [x] Explicit pinned action versions (`actions/checkout@v4`, `actions/setup-python@v5`, `actions/setup-node@v4`, `docker/login-action@v3`, `docker/setup-buildx-action@v3`, `webfactory/ssh-agent@v0.10.0`)
 - [x] CI validation and deployment separated into understandable jobs
+- [x] Docker deployment step has fallback message when secrets not configured
 - [x] Deployment failure reporting is clear and actionable
 - [x] Rollback procedure documented
 - [x] Uses Gunicorn + UvicornWorker (not systemd uvicorn service)

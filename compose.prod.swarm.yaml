@@ -39,7 +39,7 @@ services:
           - node.role == manager
 
   backend:
-    image: dms-backend:latest
+    image: ${IMAGE_NAME}:${IMAGE_TAG:-latest}
     command: >
       sh -c 'for f in /run/secrets/*; do n=$$(basename $$f | tr a-z A-Z);
       export "$$n=$$(cat $$f)"; done;
@@ -66,7 +66,7 @@ services:
         condition: on-failure
 
   migrate:
-    image: dms-backend:latest
+    image: ${IMAGE_NAME}:${IMAGE_TAG:-latest}
     command: >
       sh -c "
       until pg_isready -h db -p 5432 -U dmsuser;do
@@ -98,6 +98,8 @@ secrets:
   postgres_db:
     external: true
   gunicorn_workers:
+    external: true
+  smtp_password:
     external: true
 
 volumes:
