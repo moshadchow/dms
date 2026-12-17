@@ -8,7 +8,8 @@ on:
 
 jobs:
     build-and-deploy:
-        runs-on: ubuntu-latest
+        runs-on: self-hosted
+        name: Build and Deploy Docker Image to Swarm
 
         env:
           IMAGE_NAME: dms-backend
