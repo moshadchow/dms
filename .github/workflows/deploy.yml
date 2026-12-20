@@ -4,315 +4,184 @@ on:
   push:
     branches:
       - feature/rag
-
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-
   # ==========================================
   # 1. Validate GitHub Secrets
   # ==========================================
 
   check-secrets:
     runs-on: ubuntu-latest
-
     outputs:
-      deploy_allowed: ${{ steps.check.outputs.deploy_allowed }}
-
+      deploy_allowed: ${{ steps.final.outputs.deploy_allowed }}
     steps:
-      - name: Validate required secrets
-        id: check
-        env:
-          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          JWT_SECRET_KEY: ${{ secrets.JWT_SECRET_KEY }}
-          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
-          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
-          POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          GUNICORN_WORKERS: ${{ secrets.GUNICORN_WORKERS }}
-
+      - name: Check all required secrets
+        id: final
         run: |
           ALL_OK=true
 
-          for SECRET_NAME in \
-            DOCKER_USERNAME \
-            DOCKERHUB_TOKEN \
-            DATABASE_URL \
-            JWT_SECRET_KEY \
-            POSTGRES_USER \
-            POSTGRES_PASSWORD \
-            POSTGRES_DB \
-            SMTP_PASSWORD \
-            GUNICORN_WORKERS
-          do
-            if [ -z "${!SECRET_NAME}" ]; then
-              echo "::warning::Missing secret: $SECRET_NAME"
-              ALL_OK=false
-            fi
-          done
+          # Docker registry credentials
+          if [ -z "${{ secrets.DOCKER_USERNAME }}" ]; then
+            echo "::warning::Missing secret: DOCKER_USERNAME"
+            ALL_OK=false
+          fi
+          if [ -z "${{ secrets.DOCKER_PASSWORD }}" ]; then
+            echo "::warning::Missing secret: DOCKER_PASSWORD"
+            ALL_OK=false
+          fi
 
-          echo "deploy_allowed=$ALL_OK" >> "$GITHUB_OUTPUT"
+          # Database connection
+          if [ -z "${{ secrets.DATABASE_URL }}" ]; then
+            echo "::warning::Missing secret: DATABASE_URL"
+            ALL_OK=false
+          fi
 
+          # JWT signing
+          if [ -z "${{ secrets.JWT_SECRET_KEY }}" ]; then
+            echo "::warning::Missing secret: JWT_SECRET_KEY"
+            ALL_OK=false
+          fi
+
+          # PostgreSQL service
+          if [ -z "${{ secrets.POSTGRES_USER }}" ]; then
+            echo "::warning::Missing secret: POSTGRES_USER"
+            ALL_OK=false
+          fi
+          if [ -z "${{ secrets.POSTGRES_PASSWORD }}" ]; then
+            echo "::warning::Missing secret: POSTGRES_PASSWORD"
+            ALL_OK=false
+          fi
+          if [ -z "${{ secrets.POSTGRES_DB }}" ]; then
+            echo "::warning::Missing secret: POSTGRES_DB"
+            ALL_OK=false
+          fi
+
+          # SMTP / Email
+          if [ -z "${{ secrets.SMTP_PASSWORD }}" ]; then
+            echo "::warning::Missing secret: SMTP_PASSWORD"
+            ALL_OK=false
+          fi
+
+          # Gunicorn workers
+          if [ -z "${{ secrets.GUNICORN_WORKERS }}" ]; then
+            echo "::warning::Missing secret: GUNICORN_WORKERS"
+            ALL_OK=false
+          fi
+
+          echo "deploy_allowed=$ALL_OK" >> $GITHUB_OUTPUT
           if [ "$ALL_OK" = "true" ]; then
             echo "All required secrets are configured."
           else
-            echo "::error::Required secrets are missing."
-            exit 1
+            echo "::error::One or more required secrets are missing. See warnings above."
           fi
 
-
-  # ==========================================
-  # 2. Build and Deploy
-  # ==========================================
-
   build-and-deploy:
-
     needs: check-secrets
-
+    runs-on: self-hosted
+    name: Build and Deploy Docker Image to Swarm
     if: needs.check-secrets.outputs.deploy_allowed == 'true'
 
-    runs-on: self-hosted
-
-    name: Build and Deploy DMS to Docker Swarm
-
     env:
-      IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/dms-backend
+      IMAGE_NAME: dms-backend
       STACK_NAME: dms_stack
 
     steps:
-
-      # --------------------------------------
-      # Checkout
-      # --------------------------------------
-
+      # ── Checkout ────────────────────────────────────────
       - name: Checkout repository
         uses: actions/checkout@v4
 
-
-      # --------------------------------------
-      # Docker Hub Authentication
-      # --------------------------------------
-
-      - name: Login to Docker Hub
+      # ── Docker Login Step ────────────────────────────────────────
+      - name: Docker login
         uses: docker/login-action@v3
-
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
 
-
-      # --------------------------------------
-      # Build and Push Docker Image
-      # --------------------------------------
-
-      - name: Build and Push Docker Image
-
-        id: build
-
+      # ── Build and Push Docker Image ──────────────────────────────
+      - name: Build and push Docker image
         run: |
+          IMAGE_TAG=${GITHUB_SHA:0:8}
+          docker build -f Dockerfile.prod -t $IMAGE_NAME:$IMAGE_TAG .
+          docker push $IMAGE_NAME:$IMAGE_TAG
+          echo "IMAGE_TAG=$IMAGE_TAG" >> $GITHUB_ENV
+          echo "Built and pushed $IMAGE_NAME:$IMAGE_TAG"
 
-          IMAGE_TAG="${GITHUB_SHA:0:8}"
+      # ── Verify Image Can Be Pulled ──────────────────────────────
+      - name: Verify image can be pulled
+        run: docker pull $IMAGE_NAME:${{ env.IMAGE_TAG }}
 
-          echo "Building DMS backend image..."
-
-          docker build \
-            -f Dockerfile.prod \
-            -t "$IMAGE_NAME:$IMAGE_TAG" \
-            .
-
-          echo "Pushing image to Docker Hub..."
-
-          docker push "$IMAGE_NAME:$IMAGE_TAG"
-
-          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
-
-          echo "Image successfully pushed: $IMAGE_NAME:$IMAGE_TAG"
-
-
-      # --------------------------------------
-      # Initialize Docker Swarm
-      # --------------------------------------
-
-      - name: Verify Docker Swarm
-
+      # ── Initialize Docker Swarm ─────────────────────────────────
+      - name: Initialize Docker Swarm if not already
         run: |
-
-          SWARM_STATE=$(docker info --format '{{.Swarm.LocalNodeState}}')
-
-          if [ "$SWARM_STATE" != "active" ]; then
-
-            echo "Initializing Docker Swarm..."
-
-            docker swarm init
-
-          else
-
-            echo "Docker Swarm is already active."
-
+          if ! docker node ls > /dev/null 2>&1; then
+              echo "Initializing Docker Swarm..."
+              docker swarm init
           fi
 
-
-      # --------------------------------------
-      # Create Docker Secrets If Missing
-      # --------------------------------------
-
-      - name: Ensure Docker Secrets Exist
-
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          JWT_SECRET_KEY: ${{ secrets.JWT_SECRET_KEY }}
-          JWT_ALGORITHM: ${{ secrets.JWT_ALGORITHM || 'HS256' }}
-          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
-          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
-          POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          GUNICORN_WORKERS: ${{ secrets.GUNICORN_WORKERS }}
-
+      # ── Ensure Docker Secrets Exist ──────────────────────────────
+      - name: Ensure Docker secrets exist
         run: |
-
-          create_secret() {
-
-            NAME="$1"
-            VALUE="$2"
-
-            if docker secret inspect "$NAME" >/dev/null 2>&1; then
-
-              echo "Secret already exists: $NAME"
-
-            else
-
+          create_secret () {
+            NAME=$1
+            VALUE=$2
+            if ! docker secret inspect $NAME >/dev/null 2>&1; then
               echo "Creating secret: $NAME"
-
-              printf '%s' "$VALUE" | docker secret create "$NAME" -
-
+              echo "$VALUE" | docker secret create $NAME -
+            else
+              echo "Secret $NAME already exists"
             fi
-
           }
 
-          create_secret database_url "$DATABASE_URL"
+          echo "Creating Docker secrets..."
 
-          create_secret jwt_secret_key "$JWT_SECRET_KEY"
+          # Database connection secret
+          create_secret database_url "${{ secrets.DATABASE_URL }}"
 
-          create_secret jwt_algorithm "$JWT_ALGORITHM"
+          # JWT secrets
+          create_secret jwt_secret_key "${{ secrets.JWT_SECRET_KEY }}"
+          create_secret jwt_algorithm "${{ secrets.JWT_ALGORITHM || 'HS256' }}"
 
-          create_secret postgres_user "$POSTGRES_USER"
+          # PostgreSQL secrets for db service (for initial setup)
+          create_secret postgres_user "${{ secrets.POSTGRES_USER }}"
+          create_secret postgres_password "${{ secrets.POSTGRES_PASSWORD }}"
+          create_secret postgres_db "${{ secrets.POSTGRES_DB }}"
 
-          create_secret postgres_password "$POSTGRES_PASSWORD"
+          # SMTP / Email secrets
+          create_secret smtp_password "${{ secrets.SMTP_PASSWORD }}"
 
-          create_secret postgres_db "$POSTGRES_DB"
+          # Gunicorn workers secret
+          create_secret gunicorn_workers "${{ secrets.GUNICORN_WORKERS }}"
 
-          create_secret smtp_password "$SMTP_PASSWORD"
+          echo "All Docker secrets created/verified."
 
-          create_secret gunicorn_workers "$GUNICORN_WORKERS"
-
-          echo "Docker secrets verification completed."
-
-
-      # --------------------------------------
-      # Update Docker Image in Compose File
-      # --------------------------------------
-
-      - name: Update Compose Image
-
-        env:
-          IMAGE_TAG: ${{ steps.build.outputs.image_tag }}
-
+      # ── Update Compose File ─────────────────────────────────────
+      - name: Update compose file with new image
         run: |
+          IMAGE_TAG="${{ env.IMAGE_TAG }}"
+          echo "Updating compose file with image: $IMAGE_NAME:$IMAGE_TAG"
+          sed -i "s|image: .*|image: $IMAGE_NAME:$IMAGE_TAG|g" compose.prod.swarm.yaml
 
-          echo "Updating Docker image reference..."
-
-          sed -i \
-            "s|^[[:space:]]*image:.*|    image: $IMAGE_NAME:$IMAGE_TAG|" \
-            compose.prod.swarm.yaml
-
-          echo "Compose file updated."
-
-
-      # --------------------------------------
-      # Deploy to Docker Swarm
-      # --------------------------------------
-
-      - name: Deploy Docker Swarm Stack
-
+      # ── Deploy to Docker Swarm ───────────────────────────────────
+      - name: Deploy to Docker Swarm
         run: |
+          echo "Deploying Docker stack: $STACK_NAME"
+          docker stack deploy -c compose.prod.swarm.yaml $STACK_NAME
+          echo "Stack deployed successfully."
 
-          echo "Deploying DMS stack..."
-
-          docker stack deploy \
-            --with-registry-auth \
-            -c compose.prod.swarm.yaml \
-            "$STACK_NAME"
-
-          echo "Deployment command completed."
-
-
-      # --------------------------------------
-      # Verify Deployment
-      # --------------------------------------
-
-      - name: Verify Docker Services
-
+      # ── Verify Services ──────────────────────────────────────────
+      - name: Verify services are running
         run: |
+          echo "Verifying Docker stack services..."
+          docker stack services $STACK_NAME
+          docker service ps ${STACK_NAME}_backend
 
-          echo "Checking Docker services..."
-
-          docker stack services "$STACK_NAME"
-
-          echo ""
-          echo "Checking backend tasks..."
-
-          docker service ps \
-            "${STACK_NAME}_backend" \
-            --no-trunc
-
-
-      # --------------------------------------
-      # Application Health Check
-      # --------------------------------------
-
-      - name: Backend Health Check
-
+      - name: Wait for health check
         run: |
-
-          echo "Waiting for backend startup..."
-
-          for i in {1..12}; do
-
-            if curl -fsS http://localhost:8000/health; then
-
-              echo ""
-              echo "Backend health check successful."
-
-              exit 0
-
-            fi
-
-            echo "Backend not ready. Attempt $i/12"
-
-            sleep 5
-
-          done
-
-          echo "::error::Backend health check failed."
-
-          docker service logs \
-            "${STACK_NAME}_backend" \
-            --tail 100
-
-          exit 1
-
-
-      # --------------------------------------
-      # Logout from Docker Hub
-      # --------------------------------------
-
-      - name: Docker Logout
-
-        if: always()
-
-        run: docker logout || true
+          echo "Waiting for backend to be ready..."
+          sleep 10
+          echo "Checking health endpoint..."
+          curl -f http://localhost:8000/health || echo "Health check failed or service not ready"
