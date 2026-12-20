@@ -22,7 +22,6 @@ jobs:
 
         # ── Docker Login Step ────────────────────────────────────────
         - name: Docker login
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           uses: docker/login-action@v3
           with:
             username: ${{ secrets.DOCKER_USERNAME }}
@@ -30,7 +29,6 @@ jobs:
 
         # ── Build and Push Docker Image ─────────────────────────────
         - name: Build and push Docker image
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           run: |
             IMAGE_TAG=${GITHUB_SHA:0:8}
             docker build -f Dockerfile.prod -t $IMAGE_NAME:$IMAGE_TAG .
@@ -40,12 +38,10 @@ jobs:
 
         # ── Verify Image Can Be Pulled ──────────────────────────────
         - name: Verify image can be pulled
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           run: docker pull $IMAGE_NAME:${{ env.IMAGE_TAG }}
 
         # ── Initialize Docker Swarm ─────────────────────────────────
         - name: Initialize Docker Swarm if not already
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           run: |
             if ! docker node ls > /dev/null 2>&1; then
                 echo "Initializing Docker Swarm..."
@@ -54,7 +50,6 @@ jobs:
 
         # ── Ensure Docker Secrets Exist ──────────────────────────────
         - name: Ensure Docker secrets exist
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           run: |
             create_secret () {
               NAME=$1
@@ -74,7 +69,7 @@ jobs:
 
             # JWT secrets
             create_secret jwt_secret_key "${{ secrets.JWT_SECRET_KEY }}"
-            create_secret jwt_algorithm "${{ secrets.JWT_ALGORITHM:-HS256 }}"
+            create_secret jwt_algorithm "${{ secrets.JWT_ALGORITHM || 'HS256' }}"
 
             # PostgreSQL secrets for db service (for initial setup)
             create_secret postgres_user "${{ secrets.POSTGRES_USER }}"
@@ -91,7 +86,6 @@ jobs:
 
         # ── Update Compose File ─────────────────────────────────────
         - name: Update compose file with new image
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           run: |
             IMAGE_TAG="${{ env.IMAGE_TAG }}"
             echo "Updating compose file with image: $IMAGE_NAME:$IMAGE_TAG"
@@ -99,7 +93,6 @@ jobs:
 
         # ── Deploy to Docker Swarm ───────────────────────────────────
         - name: Deploy to Docker Swarm
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           run: |
             echo "Deploying Docker stack: $STACK_NAME"
             docker stack deploy -c compose.prod.swarm.yaml $STACK_NAME
@@ -107,14 +100,12 @@ jobs:
 
         # ── Verify Services ──────────────────────────────────────────
         - name: Verify services are running
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           run: |
             echo "Verifying Docker stack services..."
             docker stack services $STACK_NAME
             docker service ps ${STACK_NAME}_backend
 
         - name: Wait for health check
-          if: ${{ secrets.DOCKER_USERNAME && secrets.DOCKER_PASSWORD }}
           run: |
             echo "Waiting for backend to be ready..."
             sleep 10
