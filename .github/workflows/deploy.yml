@@ -11,31 +11,86 @@ jobs:
     check-secrets:
       runs-on: ubuntu-latest
       outputs:
-        deploy_allowed: ${{ steps.check.outputs.allowed }}
+        docker_username: ${{ steps.check.outputs.docker_username }}
+        docker_password: ${{ steps.check.outputs.docker_password }}
+        database_url: ${{ steps.check.outputs.database_url }}
+        jwt_secret_key: ${{ steps.check.outputs.jwt_secret_key }}
+        postgres_user: ${{ steps.check.outputs.postgres_user }}
+        postgres_password: ${{ steps.check.outputs.postgres_password }}
+        postgres_db: ${{ steps.check.outputs.postgres_db }}
+        smtp_password: ${{ steps.check.outputs.smtp_password }}
+        gunicorn_workers: ${{ steps.check.outputs.gunicorn_workers }}
       steps:
-        - name: Check all required secrets
+        - name: Check Docker credentials
           id: check
           run: |
-            MISSING=()
-            REQUIRED="DOCKER_USERNAME DOCKER_PASSWORD DATABASE_URL JWT_SECRET_KEY POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB SMTP_PASSWORD GUNICORN_WORKERS"
-
-            for SECRET_NAME in $REQUIRED; do
-              VALUE=$(eval "echo \"\${{ secrets.$SECRET_NAME }}\"")
-              if [ -z "$VALUE" ]; then
-                MISSING+=("$SECRET_NAME")
-                echo "::warning::Missing secret: $SECRET_NAME"
-              else
-                echo "Secret present: $SECRET_NAME"
-              fi
-            done
-
-            echo "Missing count: ${#MISSING[@]}"
-            if [ "${#MISSING[@]}" -gt 0 ]; then
-              echo "allow=false" >> $GITHUB_OUTPUT
-              echo "::error::Missing secrets: ${MISSING[*]}"
+            echo "docker_username=${{ secrets.DOCKER_USERNAME }}" >> $GITHUB_OUTPUT
+            if [ -z "${{ secrets.DOCKER_USERNAME }}" ] || [ -z "${{ secrets.DOCKER_PASSWORD }}" ]; then
+              echo "::warning::DOCKER_USERNAME or DOCKER_PASSWORD is missing"
             else
-              echo "allow=true" >> $GITHUB_OUTPUT
-              echo "All required secrets configured."
+              echo "docker_password=true" >> $GITHUB_OUTPUT
+            fi
+
+        - name: Check database URL
+          run: |
+            if [ -z "${{ secrets.DATABASE_URL }}" ]; then
+              echo "::warning::DATABASE_URL is missing"
+            fi
+            echo "database_url=${{ secrets.DATABASE_URL }}" >> $GITHUB_OUTPUT
+
+        - name: Check JWT secret
+          run: |
+            if [ -z "${{ secrets.JWT_SECRET_KEY }}" ]; then
+              echo "::warning::JWT_SECRET_KEY is missing"
+            fi
+            echo "jwt_secret_key=${{ secrets.JWT_SECRET_KEY }}" >> $GITHUB_OUTPUT
+
+        - name: Check PostgreSQL secrets
+          run: |
+            MISSING=()
+            if [ -z "${{ secrets.POSTGRES_USER }}" ]; then
+              echo "::warning::POSTGRES_USER is missing"
+              MISSING+=("POSTGRES_USER")
+            fi
+            if [ -z "${{ secrets.POSTGRES_PASSWORD }}" ]; then
+              echo "::warning::POSTGRES_PASSWORD is missing"
+              MISSING+=("POSTGRES_PASSWORD")
+            fi
+            if [ -z "${{ secrets.POSTGRES_DB }}" ]; then
+              echo "::warning::POSTGRES_DB is missing"
+              MISSING+=("POSTGRES_DB")
+            fi
+            echo "postgres_user=${{ secrets.POSTGRES_USER }}" >> $GITHUB_OUTPUT
+            echo "postgres_password=${{ secrets.POSTGRES_PASSWORD }}" >> $GITHUB_OUTPUT
+            echo "postgres_db=${{ secrets.POSTGRES_DB }}" >> $GITHUB_OUTPUT
+
+        - name: Check SMTP secret
+          run: |
+            if [ -z "${{ secrets.SMTP_PASSWORD }}" ]; then
+              echo "::warning::SMTP_PASSWORD is missing"
+            fi
+            echo "smtp_password=${{ secrets.SMTP_PASSWORD }}" >> $GITHUB_OUTPUT
+
+        - name: Check Gunicorn workers
+          run: |
+            if [ -z "${{ secrets.GUNICORN_WORKERS }}" ]; then
+              echo "::warning::GUNICORN_WORKERS is missing"
+            fi
+            echo "gunicorn_workers=${{ secrets.GUNICORN_WORKERS }}" >> $GITHUB_OUTPUT
+
+        - name: Final check
+          id: final
+          run: |
+            if [ -z "${{ steps.check.outputs.docker_username }}" ] || [ -z "${{ steps.check.outputs.docker_password }}" ] || \
+               [ -z "${{ steps.check.outputs.database_url }}" ] || [ -z "${{ steps.check.outputs.jwt_secret_key }}" ] || \
+               [ -z "${{ steps.check.outputs.postgres_user }}" ] || [ -z "${{ steps.check.outputs.postgres_password }}" ] || \
+               [ -z "${{ steps.check.outputs.postgres_db }}" ] || [ -z "${{ steps.check.outputs.smtp_password }}" ] || \
+               [ -z "${{ steps.check.outputs.gunicorn_workers }}" ]; then
+              echo "deploy_allowed=false" >> $GITHUB_OUTPUT
+              echo "::error::One or more required secrets are missing. Check the warnings above."
+            else
+              echo "deploy_allowed=true" >> $GITHUB_OUTPUT
+              echo "All required secrets are configured."
             fi
 
     build-and-deploy:
