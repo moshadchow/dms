@@ -13,15 +13,29 @@ jobs:
       outputs:
         deploy_allowed: ${{ steps.check.outputs.allowed }}
       steps:
-        - name: Check Docker credentials
+        - name: Check all required secrets
           id: check
           run: |
-            if [ "${{ secrets.DOCKER_USERNAME }}" = "" ] || [ "${{ secrets.DOCKER_PASSWORD }}" = "" ]; then
+            MISSING=()
+            REQUIRED="DOCKER_USERNAME DOCKER_PASSWORD DATABASE_URL JWT_SECRET_KEY POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB SMTP_PASSWORD GUNICORN_WORKERS"
+
+            for SECRET_NAME in $REQUIRED; do
+              VALUE=$(eval "echo \"\${{ secrets.$SECRET_NAME }}\"")
+              if [ -z "$VALUE" ]; then
+                MISSING+=("$SECRET_NAME")
+                echo "::warning::Missing secret: $SECRET_NAME"
+              else
+                echo "Secret present: $SECRET_NAME"
+              fi
+            done
+
+            echo "Missing count: ${#MISSING[@]}"
+            if [ "${#MISSING[@]}" -gt 0 ]; then
               echo "allow=false" >> $GITHUB_OUTPUT
-              echo "::warning::Docker credentials not found. Deployment skipped."
+              echo "::error::Missing secrets: ${MISSING[*]}"
             else
               echo "allow=true" >> $GITHUB_OUTPUT
-              echo "Docker credentials found. Skipping secrets check warning."
+              echo "All required secrets configured."
             fi
 
     build-and-deploy:
