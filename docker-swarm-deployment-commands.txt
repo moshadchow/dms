@@ -37,6 +37,7 @@ tar --exclude=node_modules --exclude=.git --exclude=__pycache__ --exclude=.venv 
 
 - docker swarm init
 - docker node ls
+- sudo docker secret rm database_url
 - echo -n "postgresql+psycopg2://dmsuser:dmspass_2026@db:5432/dmsdb" | docker secret create databse_url -
 - docker secret ls
 ===================Docker Swarm DB access=========================
