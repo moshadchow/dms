@@ -160,7 +160,3 @@ Check `specs/` for the highest number before starting new work. Do not create a 
 - Short imperative subjects in repo's existing style (e.g. `Implemented Reply correspondence lifecycle-v1`).
 - End git commit messages with: `Co-Authored-By: Claude Code <noreply@anthropic.com>`
 - End pull request descriptions with: `🤖 Generated with [Claude Code](https://claude.com/claude-code)`
-
-
-
-- Hello
