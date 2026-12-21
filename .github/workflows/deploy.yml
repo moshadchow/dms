@@ -86,7 +86,7 @@ jobs:
     if: needs.check-secrets.outputs.deploy_allowed == 'true'
 
     env:
-      IMAGE_NAME: dms-backend
+      IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/dms-backend
       STACK_NAME: dms_stack
 
     steps:
@@ -103,12 +103,17 @@ jobs:
 
       # ── Build and Push Docker Image ──────────────────────────────
       - name: Build and push Docker image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           IMAGE_TAG=${GITHUB_SHA:0:8}
-          docker build -f Dockerfile.prod -t $IMAGE_NAME:$IMAGE_TAG .
-          docker push $IMAGE_NAME:$IMAGE_TAG
+          IMAGE_NAME=${DOCKERHUB_USERNAME}/dms-backend
+          echo "Building Docker image: ${IMAGE_NAME}:${IMAGE_TAG}"
+          docker build -f Dockerfile.prod -t ${IMAGE_NAME}:${IMAGE_TAG} .
+          docker push ${IMAGE_NAME}:${IMAGE_TAG}
+          docker push ${IMAGE_NAME}:latest
           echo "IMAGE_TAG=$IMAGE_TAG" >> $GITHUB_ENV
-          echo "Built and pushed $IMAGE_NAME:$IMAGE_TAG"
+          echo "Built and pushed ${IMAGE_NAME}:${IMAGE_TAG}"
 
       # ── Verify Image Can Be Pulled ──────────────────────────────
       - name: Verify image can be pulled
