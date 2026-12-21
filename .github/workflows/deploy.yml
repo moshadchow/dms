@@ -181,10 +181,17 @@ jobs:
       # ── Check for port conflicts before deploy ─────────────────
       - name: Check for port conflicts
         run: |
-          if docker service ls --format '{{.Name}}' | grep -q '^dmsfastapi_backend$'; then
-            echo "::error::Port 8000 is occupied by stale service 'dmsfastapi_backend' from a previous stack."
-            echo "::error::Remove the old stack first: docker stack rm <stack-name> --with-register"
-            echo "::error::Or change the host port in compose.prod.swarm.yaml (e.g. \"8080:8000\") and update nginx."
+          echo "=== Checking port 8000 availability on host ==="
+          echo "--- Host listeners on port 8000 ---"
+          ss -tlnp 2>/dev/null | grep ':8000' || echo "No host listener found on port 8000"
+          echo "--- Swarm services with published ports ---"
+          docker service ls --format '{{.Name}}\t{{.Ports}}' | grep ':8000' || echo "No swarm service publishing port 8000"
+          echo "--- All swarm services ---"
+          docker service ls || echo "No swarm services found"
+
+          if ss -tlnp 2>/dev/null | grep -q ':8000'; then
+            echo "::error::Port 8000 is occupied on the host by another process."
+            echo "::error::Free port 8000 (e.g. remove stale stacks: docker stack rm <stack-name>) before deploying."
             exit 1
           fi
 
@@ -200,22 +207,31 @@ jobs:
         run: |
           echo "Verifying Docker stack services..."
           docker stack services $STACK_NAME
+          echo "--- Published ports ---"
+          docker service ls --format '{{.Name}}\t{{.Ports}}'
+          echo "--- Backend service tasks ---"
           docker service ps ${STACK_NAME}_backend
 
       - name: Wait for health check
         run: |
           echo "Waiting for backend to be ready..."
+          # Try localhost first, then fall back to the node IP if localhost doesn't work
+          NODE_IP=$(hostname -I | awk '{print $1}')
           for i in $(seq 1 30); do
-            if curl -f -s http://localhost:8000/health >/dev/null 2>&1; then
+            if curl -f -s http://localhost:8000/health >/dev/null 2>&1 || \
+               curl -f -s http://${NODE_IP}:8000/health >/dev/null 2>&1; then
               echo "Backend is healthy."
               exit 0
             fi
             echo "Attempt $i failed:"
             echo "  - Service status:"; docker service ps ${STACK_NAME}_backend --no-trunc --no-resolve | tail -5 || true
+            echo "  - Host listeners:"; ss -tlnp 2>/dev/null | grep ':8000' || echo "  (none)"
+            echo "  - Swarm published ports:"; docker service ls --format '{{.Ports}}' | grep ':8000' || echo "  (none)"
             echo "  - Recent logs:"; docker service logs --tail 10 ${STACK_NAME}_backend 2>/dev/null || true
             echo "  - Retrying in 5s..."; sleep 5
           done
           echo "::error::Backend health check failed after 150s."
           echo "Final service state:"; docker service ps ${STACK_NAME}_backend --no-trunc --no-resolve || true
+          echo "Final host listeners:"; ss -tlnp 2>/dev/null | grep ':8000' || echo "  (none)"
           echo "Final logs:"; docker service logs --tail 50 ${STACK_NAME}_backend || true
           exit 1
