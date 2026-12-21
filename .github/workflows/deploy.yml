@@ -202,9 +202,12 @@ jobs:
               echo "Backend is healthy."
               exit 0
             fi
-            echo "Attempt $i failed, retrying in 5s..."
-            sleep 5
+            echo "Attempt $i failed:"
+            echo "  - Service status:"; docker service ps ${STACK_NAME}_backend --no-trunc --no-resolve | tail -5 || true
+            echo "  - Recent logs:"; docker service logs --tail 10 ${STACK_NAME}_backend 2>/dev/null || true
+            echo "  - Retrying in 5s..."; sleep 5
           done
           echo "::error::Backend health check failed after 150s."
-          docker service logs ${STACK_NAME}_backend || true
+          echo "Final service state:"; docker service ps ${STACK_NAME}_backend --no-trunc --no-resolve || true
+          echo "Final logs:"; docker service logs --tail 50 ${STACK_NAME}_backend || true
           exit 1
