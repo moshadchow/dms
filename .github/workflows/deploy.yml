@@ -168,7 +168,15 @@ jobs:
         run: |
           IMAGE_TAG="${{ env.IMAGE_TAG }}"
           echo "Updating compose file with image: $IMAGE_NAME:$IMAGE_TAG"
-          sed -i "s|image: .*|image: $IMAGE_NAME:$IMAGE_TAG|g" compose.prod.swarm.yaml
+          # Only replace the variable-based image lines (backend/migrate),
+          # leaving 'image: postgres:16' untouched.
+          sed -i 's|image: ${IMAGE_NAME}:${IMAGE_TAG:-latest}|image: '"$IMAGE_NAME:$IMAGE_TAG"'|g' compose.prod.swarm.yaml
+
+      # ── Verify compose file image lines ─────────────────────
+      - name: Verify compose file images
+        run: |
+          echo "=== compose.prod.swarm.yaml image lines ==="
+          grep -n "image:" compose.prod.swarm.yaml
 
       # ── Check for port conflicts before deploy ─────────────────
       - name: Check for port conflicts

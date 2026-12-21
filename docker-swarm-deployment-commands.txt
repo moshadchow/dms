@@ -47,3 +47,13 @@ sudo docker exec -it <container-id-or-name> psql -U dmsuser -d dmsdb
 ==================Add secrects (from.env_prod) to Docker swarm==========================
 export DATABASE_URL=$$(cat /run/secrets/db_echo) &&
 
+The workflow runs on your self-hosted runner with Docker/Swarm access. Before the next run:
+
+# 1. Find the stale stack holding port 8000
+docker service ls | grep dmsfastapi
+
+# 2. Remove it (use the real stack name, e.g. dmsfastapi)
+docker stack rm dmsfastapi
+
+# 3. Push a commit to feature/rag — the workflow will then build, push, and deploy cleanly
+
