@@ -57,3 +57,10 @@ docker stack rm dmsfastapi
 
 # 3. Push a commit to feature/rag — the workflow will then build, push, and deploy cleanly
 
+# checking docker stack service
+docker service ps dms_stack_backend
+
+docker service logs dms_stack_backend --tail 100 -f
+
+curl -I http://127.0.0.1:8000/openapi.json
+
