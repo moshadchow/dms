@@ -170,6 +170,16 @@ jobs:
           echo "Updating compose file with image: $IMAGE_NAME:$IMAGE_TAG"
           sed -i "s|image: .*|image: $IMAGE_NAME:$IMAGE_TAG|g" compose.prod.swarm.yaml
 
+      # ── Check for port conflicts before deploy ─────────────────
+      - name: Check for port conflicts
+        run: |
+          if docker service ls --format '{{.Name}}' | grep -q '^dmsfastapi_backend$'; then
+            echo "::error::Port 8000 is occupied by stale service 'dmsfastapi_backend' from a previous stack."
+            echo "::error::Remove the old stack first: docker stack rm <stack-name> --with-register"
+            echo "::error::Or change the host port in compose.prod.swarm.yaml (e.g. \"8080:8000\") and update nginx."
+            exit 1
+          fi
+
       # ── Deploy to Docker Swarm ───────────────────────────────────
       - name: Deploy to Docker Swarm
         run: |
@@ -187,6 +197,14 @@ jobs:
       - name: Wait for health check
         run: |
           echo "Waiting for backend to be ready..."
-          sleep 10
-          echo "Checking health endpoint..."
-          curl -f http://localhost:8000/health || echo "Health check failed or service not ready"
+          for i in $(seq 1 30); do
+            if curl -f -s http://localhost:8000/health >/dev/null 2>&1; then
+              echo "Backend is healthy."
+              exit 0
+            fi
+            echo "Attempt $i failed, retrying in 5s..."
+            sleep 5
+          done
+          echo "::error::Backend health check failed after 150s."
+          docker service logs ${STACK_NAME}_backend || true
+          exit 1
