@@ -15,7 +15,7 @@ bcrypt==4.0.1                 # passlib 1.7.4 breaks with bcrypt 4.1+
 python-multipart==0.0.9       # for file upload form parsing
 
 # ── Config ────────────────────────────────────
-pydantic-settings==2.2.1
+pydantic-settings==2.16.3
 
 # ── LangChain / RAG (spec 38) ─────────────────
 # Google Generative AI (Gemini) chat + embeddings provider. Pinned to a
