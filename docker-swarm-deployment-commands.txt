@@ -57,6 +57,9 @@ docker stack rm dmsfastapi
 
 # 3. Push a commit to feature/rag — the workflow will then build, push, and deploy cleanly
 
+# Remove Docker stack
+docker stack rm dms_stack
+
 # checking docker stack service
 docker service ps dms_stack_backend
 
