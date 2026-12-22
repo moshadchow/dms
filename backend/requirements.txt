@@ -21,6 +21,10 @@ pydantic-settings==2.2.1
 # Google Generative AI (Gemini) chat + embeddings provider. Pinned to a
 # version compatible with the installed langchain-core release.
 langchain-google-genai==4.5.3
+langchain-community==0.4.2
+langchain-text-splitters==1.2.0
+langgraph==1.2.24
+faiss-cpu==1.16.0
 
 # ── Testing ───────────────────────────────────
 pytest==8.2.0
