@@ -195,7 +195,7 @@ jobs:
             # Wait for stack removal
             echo "Waiting for stack removal..."
             for i in {1..30}; do
-              if ! docker stack ls --filter "name=$CONFLICTING_STACK" | grep -q "$CONFLICTING_STACK"; then
+              if ! docker stack ls | grep -q "$CONFLICTING_STACK"; then
                 echo "Stack removed successfully."
                 break
               fi
@@ -211,11 +211,10 @@ jobs:
             # Try to identify what's using the port
             ss -tlnp 2>/dev/null | grep ':8000' || true
             # If it's still the swarm service from a previous deployment, try force cleanup
-            REMANING_STACK=$(docker service ls --format '{{.Name}}' | grep -i _backend || true)
-            if [ -n "$REMANING_STACK" ]; then
-              echo "Attempting cleanup of remaining stack: $REMANING_STACK"
-              docker stack rm "$REMANING_STACK" 2>/dev/null || true
-            fi
+            # Try to identify what's using the port and if it's docker
+            echo "Attempting force removal of potential stale stack..."
+            docker stack rm dms 2>/dev/null || true
+            docker stack rm dms_stack 2>/dev/null || true
             exit 1
           fi
 
