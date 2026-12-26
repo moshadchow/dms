@@ -207,14 +207,21 @@ jobs:
 
           # Final check: if port still occupied by anything
           if ss -tlnp 2>/dev/null | grep -q ':8000'; then
-            echo "::warning::Port 8000 still occupied after stack removal attempt."
-            # Try to identify what's using the port
+            echo "::warning::Port 8000 still occupied after stack removal attempt. Waiting for socket release..."
+            # Wait up to 10 seconds for port to be released by the OS kernel after stack removal
+            for j in {1..5}; do
+              sleep 2
+              if ! ss -tlnp 2>/dev/null | grep -q ':8000'; then
+                echo "Port 8000 has been released successfully."
+                break
+              fi
+            done
+          fi
+
+          # Absolute final check
+          if ss -tlnp 2>/dev/null | grep -q ':8000'; then
+            echo "::error::Port 8000 is still occupied on the host."
             ss -tlnp 2>/dev/null | grep ':8000' || true
-            # If it's still the swarm service from a previous deployment, try force cleanup
-            # Try to identify what's using the port and if it's docker
-            echo "Attempting force removal of potential stale stack..."
-            docker stack rm dms 2>/dev/null || true
-            docker stack rm dms_stack 2>/dev/null || true
             exit 1
           fi
 
