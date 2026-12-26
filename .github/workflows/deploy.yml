@@ -182,16 +182,29 @@ jobs:
       - name: Check for port conflicts
         run: |
           echo "=== Checking port 8000 availability on host ==="
-          echo "--- Host listeners on port 8000 ---"
-          ss -tlnp 2>/dev/null | grep ':8000' || echo "No host listener found on port 8000"
-          echo "--- Swarm services with published ports ---"
-          docker service ls --format '{{.Name}}\t{{.Ports}}' | grep ':8000' || echo "No swarm service publishing port 8000"
-          echo "--- All swarm services ---"
-          docker service ls || echo "No swarm services found"
 
+          # Check if port 8000 is occupied by a swarm service
+          CONFLICTING_STACK=$(docker service ls --format '{{.Name}}\t{{.Ports}}' | grep ':8000' | awk '{print $1}' | cut -d'_' -f1 | sort -u || true)
+
+          if [ -n "$CONFLICTING_STACK" ]; then
+            echo "::warning::Port 8000 is occupied by stack: $CONFLICTING_STACK"
+            echo "Removing stale stack: $CONFLICTING_STACK"
+            docker stack rm "$CONFLICTING_STACK"
+
+            # Wait for stack removal
+            echo "Waiting for stack removal..."
+            for i in {1..30}; do
+              if ! docker stack ls | grep -q "$CONFLICTING_STACK"; then
+                echo "Stack removed successfully."
+                break
+              fi
+              sleep 2
+            done
+          fi
+
+          # Final check: if port still occupied by anything
           if ss -tlnp 2>/dev/null | grep -q ':8000'; then
-            echo "::error::Port 8000 is occupied on the host by another process."
-            echo "::error::Free port 8000 (e.g. remove stale stacks: docker stack rm <stack-name>) before deploying."
+            echo "::error::Port 8000 is still occupied on the host."
             exit 1
           fi
 
