@@ -41,9 +41,25 @@ tar --exclude=node_modules --exclude=.git --exclude=__pycache__ --exclude=.venv 
 - echo -n "postgresql+psycopg2://dmsuser:dmspass_2026@db:5432/dmsdb" | docker secret create databse_url -
 - docker secret ls
 ===================Docker Swarm DB access=========================
-sudo docker ps --filter "label=com.docker.swarm.service.name=dmsfastapi_db"
+sudo docker ps --filter "label=com.docker.swarm.service.name=dms_stack_db"
 sudo docker exec -it <container-id-or-name> psql -U dmsuser -d dmsdb
 
+==============How to run migration script in the docker swarm=================
+
+backend_container="$(sudo docker ps -q \
+  --filter "label=com.docker.swarm.service.name=dms_stack_backend" | head -n 1)"
+
+test -n "$backend_container" || {
+  echo "No running dms_stack_backend container found"
+  exit 1
+}
+
+sudo docker exec "$backend_container" sh -lc '
+  cd /app
+  export DATABASE_URL="$(cat /run/secrets/database_url)"
+  python seed.py
+'
+==============end=================
 ==================Add secrects (from.env_prod) to Docker swarm==========================
 export DATABASE_URL=$$(cat /run/secrets/db_echo) &&
 
@@ -66,4 +82,38 @@ docker service ps dms_stack_backend
 docker service logs dms_stack_backend --tail 100 -f
 
 curl -I http://127.0.0.1:8000/openapi.json
+
+==================Check cron job logs======================
+tail -n 50 /home/mchowdhury/logs/sync_uploads.log
+=========Cron jon SSH key =================================
+First check whether that key exists:
+ls -l /home/mchowdhury/.ssh/id_ed25519_dms_sync \
+      /home/mchowdhury/.ssh/id_ed25519_dms_sync.pub
+If it exists, display its public key:
+cat /home/mchowdhury/.ssh/id_ed25519_dms_sync.pub
+Add that public key to the destination server (123.176.58.16) for user almalinux:
+sudo install -d -m 700 -o almalinux -g almalinux /home/almalinux/.ssh
+sudo vi /home/almalinux/.ssh/authorized_keys
+Paste the public-key line, then run:
+sudo chown almalinux:almalinux /home/almalinux/.ssh/authorized_keys
+sudo chmod 600 /home/almalinux/.ssh/authorized_keys
+sudo restorecon -Rv /home/almalinux/.ssh
+On the source/UAT server, test the exact key the script uses:
+ssh -p 22 \
+  -i /home/mchowdhury/.ssh/id_ed25519_dms_sync \
+  -o IdentitiesOnly=yes \
+  -o BatchMode=yes \
+  -o StrictHostKeyChecking=yes \
+  almalinux@123.176.58.16 \
+  'whoami'
+Then update the script’s SSH_OPTS line to include IdentitiesOnly=yes:
+SSH_OPTS=(-p "${DEST_PORT}" -i "${SSH_KEY}" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20)
+On the destination server, ensure the remote user can write the target directories:
+sudo install -d -m 750 -o almalinux -g almalinux /opt/103.244.247.84
+sudo install -d -m 750 -o almalinux -g almalinux /opt/103.244.247.84/backups_data
+Finally, rerun the script manually:
+/home/mchowdhury/sync_uploads.sh
+echo "Exit code: $?"
+tail -n 50 /home/mchowdhury/logs/sync_uploads.log
+
 
