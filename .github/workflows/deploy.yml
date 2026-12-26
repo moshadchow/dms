@@ -87,6 +87,7 @@ jobs:
 
     env:
       IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/dms-backend
+      # Default stack name; will be overridden if a conflicting stack is detected
       STACK_NAME: dms_stack
 
     steps:
@@ -187,24 +188,34 @@ jobs:
           CONFLICTING_STACK=$(docker service ls --format '{{.Name}}\t{{.Ports}}' | grep ':8000' | awk '{print $1}' | cut -d'_' -f1 | sort -u || true)
 
           if [ -n "$CONFLICTING_STACK" ]; then
-            echo "::warning::Port 8000 is occupied by stack: $CONFLICTING_STACK"
+            echo "::warning::Port 8000 is occupied by stack/service: $CONFLICTING_STACK"
             echo "Removing stale stack: $CONFLICTING_STACK"
-            docker stack rm "$CONFLICTING_STACK"
+            docker stack rm "$CONFLICTING_STACK" 2>/dev/null || true
 
             # Wait for stack removal
             echo "Waiting for stack removal..."
             for i in {1..30}; do
-              if ! docker stack ls | grep -q "$CONFLICTING_STACK"; then
+              if ! docker stack ls --filter "name=$CONFLICTING_STACK" | grep -q "$CONFLICTING_STACK"; then
                 echo "Stack removed successfully."
                 break
               fi
               sleep 2
             done
+          else
+            echo "No stack occupying port 8000 found."
           fi
 
           # Final check: if port still occupied by anything
           if ss -tlnp 2>/dev/null | grep -q ':8000'; then
-            echo "::error::Port 8000 is still occupied on the host."
+            echo "::warning::Port 8000 still occupied after stack removal attempt."
+            # Try to identify what's using the port
+            ss -tlnp 2>/dev/null | grep ':8000' || true
+            # If it's still the swarm service from a previous deployment, try force cleanup
+            REMANING_STACK=$(docker service ls --format '{{.Name}}' | grep -i _backend || true)
+            if [ -n "$REMANING_STACK" ]; then
+              echo "Attempting cleanup of remaining stack: $REMANING_STACK"
+              docker stack rm "$REMANING_STACK" 2>/dev/null || true
+            fi
             exit 1
           fi
 
